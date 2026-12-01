@@ -181,6 +181,20 @@ function handleAddPending_(records) {
     }
   } catch (e) {}
 
+  // Clear stale rows from legacy Sheet1 (if it still exists) so old paid records never confuse anyone
+  try {
+    var ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+    var legacy = ss.getSheetByName('Sheet1');
+    if (legacy && legacy.getName() !== sheet.getName()) {
+      var legLastRow = legacy.getLastRow();
+      if (legLastRow >= 2) {
+        legacy.deleteRows(2, legLastRow - 1);
+      }
+    }
+  } catch (legErr) {
+    Logger.log('Legacy Sheet1 cleanup skipped: ' + legErr);
+  }
+
   return numRows;
 }
 

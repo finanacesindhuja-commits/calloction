@@ -91,8 +91,17 @@ async function syncToGoogleSheets(action, payload) {
       headers: { 'Content-Type': 'application/json' },
       timeout: 60000
     });
-    console.log(`[Google Sheets Sync] ${action} Success:`, response.data);
-    return { ok: true, data: response.data };
+    const resData = response.data;
+    const isSuccess = typeof resData === 'object' && resData !== null && resData.status === 'success';
+    if (!isSuccess) {
+      const errMsg = typeof resData === 'string'
+        ? 'Google Apps Script returned HTML/non-JSON response'
+        : (resData?.message || 'Google Apps Script returned non-success status');
+      console.error(`[Google Sheets Sync] ${action} Rejected:`, errMsg);
+      return { ok: false, error: errMsg, data: resData };
+    }
+    console.log(`[Google Sheets Sync] ${action} Success:`, resData);
+    return { ok: true, data: resData };
   } catch (error) {
     console.error(`[Google Sheets Sync] Error (${action}): ${error.message}`);
     return { ok: false, error: error.message };
@@ -190,9 +199,10 @@ app.get('/whatsapp', (req, res) => {
 
     <!-- QR Code Section -->
     <div id="qrSection" class="hidden text-center">
-      <div class="bg-white p-4 rounded-2xl inline-block shadow-lg mb-4">
-        <img id="qrImage" src="" alt="WhatsApp QR Code" class="w-64 h-64 mx-auto" />
+      <div class="bg-white p-4 rounded-2xl inline-block shadow-lg mb-3">
+        <img id="qrImage" src="" alt="WhatsApp QR Code" class="w-64 h-64 mx-auto" style="image-rendering: pixelated;" />
       </div>
+      <p id="qrTimestamp" class="text-[11px] text-emerald-400/80 font-mono mb-3"></p>
       <div class="bg-slate-800/60 rounded-2xl p-4 text-left border border-white/5 mb-4">
         <p class="text-xs font-bold text-emerald-400 uppercase tracking-wider mb-2">Connection Instructions:</p>
         <ol class="text-xs text-slate-300 space-y-1.5 list-decimal list-inside leading-relaxed">
@@ -203,7 +213,7 @@ app.get('/whatsapp', (req, res) => {
         </ol>
       </div>
       <div class="mb-4">
-        <button onclick="refreshQR()" class="inline-flex items-center gap-2 px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold rounded-xl border border-white/10 transition-all hover:border-emerald-500/50">
+        <button id="refreshQrBtn" onclick="refreshQR()" class="inline-flex items-center gap-2 px-4 py-2 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 text-xs font-bold rounded-xl border border-white/10 transition-all hover:border-emerald-500/50">
           <svg class="w-4 h-4 text-emerald-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"></path></svg>
           Get Fresh QR Code
         </button>
@@ -241,16 +251,23 @@ app.get('/whatsapp', (req, res) => {
     </div>
 
     <!-- Loading Spinner -->
-    <div id="loadingSection" class="text-center py-10">
+    <div id="loadingSection" class="text-center py-8">
       <div class="animate-spin rounded-full h-10 w-10 border-t-2 border-b-2 border-emerald-500 mx-auto mb-3"></div>
-      <p class="text-xs text-slate-400">Starting WhatsApp Engine...</p>
+      <p id="loadingText" class="text-xs text-slate-300 font-semibold mb-1">Starting WhatsApp Engine...</p>
+      <p id="loadingSubText" class="text-[11px] text-slate-500 mb-5">Generating QR Code, please wait a few seconds...</p>
+      <button id="forceQrBtn" onclick="refreshQR()" class="inline-flex items-center gap-2 px-4 py-2 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 text-xs font-bold rounded-xl border border-white/10 transition-all hover:border-emerald-500/50">
+        <svg class="w-4 h-4 text-emerald-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"></path></svg>
+        Force Fresh QR Code
+      </button>
     </div>
   </div>
 
   <script>
+    let isResetting = false;
+
     async function checkStatus() {
       try {
-        const res = await fetch('/api/whatsapp/status');
+        const res = await fetch('/api/whatsapp/status', { cache: 'no-store' });
         const data = await res.json();
 
         const badge = document.getElementById('statusBadge');
@@ -259,6 +276,7 @@ app.get('/whatsapp', (req, res) => {
         const loadingSection = document.getElementById('loadingSection');
 
         if (data.isConnected) {
+          isResetting = false;
           badge.className = 'flex items-center justify-center gap-2 py-2 px-4 rounded-xl mb-6 bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 text-xs font-bold uppercase tracking-wider';
           badge.innerHTML = '<span class="w-2.5 h-2.5 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]"></span> Connected & Active';
           
@@ -268,16 +286,32 @@ app.get('/whatsapp', (req, res) => {
           loadingSection.classList.add('hidden');
           connectedSection.classList.remove('hidden');
         } else if (data.status === 'SCAN_QR' && data.qrCode) {
+          isResetting = false;
           badge.className = 'flex items-center justify-center gap-2 py-2 px-4 rounded-xl mb-6 bg-yellow-500/10 text-yellow-400 border border-yellow-500/20 text-xs font-bold uppercase tracking-wider';
           badge.innerHTML = '<span class="w-2.5 h-2.5 rounded-full bg-yellow-400 animate-ping"></span> QR Code Ready - Please Scan';
 
-          document.getElementById('qrImage').src = data.qrCode;
+          const imgEl = document.getElementById('qrImage');
+          if (imgEl.src !== data.qrCode) {
+            imgEl.src = data.qrCode;
+          }
+          const tsEl = document.getElementById('qrTimestamp');
+          if (data.qrGeneratedAt) {
+            const ageSec = Math.max(0, Math.floor((Date.now() - data.qrGeneratedAt) / 1000));
+            tsEl.textContent = 'QR Refreshed ' + ageSec + 's ago (Auto-updates if expired)';
+          } else {
+            tsEl.textContent = '';
+          }
           connectedSection.classList.add('hidden');
           loadingSection.classList.add('hidden');
           qrSection.classList.remove('hidden');
         } else {
           badge.className = 'flex items-center justify-center gap-2 py-2 px-4 rounded-xl mb-6 bg-slate-800 text-slate-400 text-xs font-bold uppercase tracking-wider';
-          badge.innerHTML = '<span class="w-2.5 h-2.5 rounded-full bg-slate-500 animate-pulse"></span> Connecting to WhatsApp...';
+          badge.innerHTML = '<span class="w-2.5 h-2.5 rounded-full bg-slate-500 animate-pulse"></span> ' + (isResetting ? 'Generating Fresh QR...' : 'Connecting to WhatsApp...');
+
+          const loadingText = document.getElementById('loadingText');
+          const loadingSubText = document.getElementById('loadingSubText');
+          loadingText.textContent = isResetting ? 'Resetting Session & Creating QR...' : ('Status: ' + (data.status || 'CONNECTING'));
+          loadingSubText.textContent = data.lastError ? ('Last note: ' + data.lastError + ' — auto-recovering...') : 'Waiting for WhatsApp QR Code...';
 
           qrSection.classList.add('hidden');
           connectedSection.classList.add('hidden');
@@ -315,13 +349,25 @@ app.get('/whatsapp', (req, res) => {
     }
 
     async function refreshQR() {
+      if (isResetting) return;
+      isResetting = true;
+      const btn1 = document.getElementById('refreshQrBtn');
+      const btn2 = document.getElementById('forceQrBtn');
+      if (btn1) btn1.disabled = true;
+      if (btn2) btn2.disabled = true;
+
       const badge = document.getElementById('statusBadge');
-      badge.innerHTML = '<span class="w-2.5 h-2.5 rounded-full bg-yellow-400 animate-spin"></span> Generating new QR Code...';
+      badge.innerHTML = '<span class="w-2.5 h-2.5 rounded-full bg-yellow-400 animate-spin"></span> Generating Fresh QR Code...';
       try {
         await fetch('/api/whatsapp/restart', { method: 'POST' });
-        setTimeout(checkStatus, 1500);
       } catch (e) {
         console.error(e);
+      } finally {
+        setTimeout(() => {
+          if (btn1) btn1.disabled = false;
+          if (btn2) btn2.disabled = false;
+          checkStatus();
+        }, 1500);
       }
     }
 
@@ -331,7 +377,7 @@ app.get('/whatsapp', (req, res) => {
       location.reload();
     }
 
-    setInterval(checkStatus, 3000);
+    setInterval(checkStatus, 2000);
     checkStatus();
   </script>
 </body>
@@ -2760,7 +2806,12 @@ async function syncAllPendingToGoogleSheets({ force = false } = {}) {
     } else {
       console.error(`[Google Sheets Sync] Sync failed for ${records.length} records: ${syncRes?.error || 'Unknown error'}`);
     }
-    return { syncedCount: records.length, synced: Boolean(syncRes?.ok) };
+    return {
+      syncedCount: records.length,
+      synced: Boolean(syncRes?.ok),
+      sheetResponse: syncRes?.data || null,
+      error: syncRes?.error || null
+    };
   } finally {
     isGoogleSheetsSyncRunning = false;
   }
@@ -2851,10 +2902,10 @@ app.listen(PORT, '0.0.0.0', () => {
     console.error('[WhatsApp] Failed to start WhatsApp engine:', err.message);
   });
 
-  // WhatsApp Watchdog: Check every 1 minute — auto-reinitialize if disconnected
+  // WhatsApp Watchdog: Check every 1 minute — auto-reinitialize only if truly idle/disconnected
   setInterval(() => {
     const status = whatsappService.getStatus();
-    if (status.status === 'DISCONNECTED') {
+    if (status.status === 'DISCONNECTED' && !whatsappService.isInitializing && !whatsappService.isResetting && !whatsappService.reconnectTimer) {
       console.log('[WhatsApp Watchdog] Disconnected detected — attempting auto-reconnect...');
       whatsappService.init().catch(err => {
         console.error('[WhatsApp Watchdog] Reconnect failed:', err.message);
