@@ -181,9 +181,13 @@ function handleAddPending_(records) {
     }
   } catch (e) {}
 
-  // Clear stale rows from legacy Sheet1 (if it still exists) so old paid records never confuse anyone
+  // Move Pending Collections tab to first position & clear stale rows from legacy Sheet1
   try {
     var ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+    if (sheet.getIndex() !== 1) {
+      ss.setActiveSheet(sheet);
+      ss.moveActiveSheet(1);
+    }
     var legacy = ss.getSheetByName('Sheet1');
     if (legacy && legacy.getName() !== sheet.getName()) {
       var legLastRow = legacy.getLastRow();
@@ -229,7 +233,7 @@ function handleRemovePaid_(body) {
 
   var candidateCols = idColIdx !== -1
     ? [idColIdx + 1]
-    : [Math.min(12, lastCol), Math.min(8, lastCol)].filter(function (v, i, a) { return v >= 1 && a.indexOf(v) === i; });
+    : [Math.min(13, lastCol), Math.min(12, lastCol), Math.min(8, lastCol)].filter(function (v, i, a) { return v >= 1 && a.indexOf(v) === i; });
 
   var removed = 0;
   var rowsToDelete = {};

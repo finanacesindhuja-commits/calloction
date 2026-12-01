@@ -109,15 +109,26 @@ async function syncToGoogleSheets(action, payload) {
 }
 
 function removePaidFromGoogleSheets(scheduleIds, contextLabel = 'payment') {
+  scheduleGoogleSheetsRefresh(`remove-${contextLabel}`, 8000);
   if (!Array.isArray(scheduleIds) || scheduleIds.length === 0) return;
   const uniqueIds = [...new Set(scheduleIds.filter(id => id !== null && id !== undefined && id !== ''))];
   if (uniqueIds.length === 0) return;
   const strIds = uniqueIds.map(id => String(id));
   const numIds = uniqueIds.map(id => Number(id)).filter(n => !Number.isNaN(n));
-  syncToGoogleSheets('REMOVE_PAID', {
+  const payload = {
     scheduleIds: [...strIds, ...numIds],
     scheduleId: strIds[0],
     ids: [...strIds, ...numIds]
+  };
+
+  syncToGoogleSheets('REMOVE_PAID', payload).then(res => {
+    if (!res?.ok) {
+      setTimeout(() => {
+        syncToGoogleSheets('REMOVE_PAID', payload).catch(err =>
+          console.error(`[Google Sheets] Retry ${contextLabel} remove error:`, err.message)
+        );
+      }, 3000);
+    }
   }).catch(err => console.error(`[Google Sheets] Async ${contextLabel} remove error:`, err.message));
 }
 
@@ -892,6 +903,9 @@ app.post('/api/admin/heal-all', async (req, res) => {
     }
 
     res.json({ message: 'Heal complete', totalFixed, report });
+    if (totalFixed > 0) {
+      scheduleGoogleSheetsRefresh('heal-all', 5000);
+    }
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -974,9 +988,12 @@ app.post('/api/collections/:id/pay', async (req, res) => {
       }
     }
 
-    // Google Sheets Sync: Remove specific schedule row when paid or base bill is fully collected
+    // Google Sheets Sync: Remove specific schedule row when paid or base bill is fully collected,
+    // and always queue a debounced full-sync so partial payments also update the sheet cleanly.
     if (['Paid', 'Received', 'Verified'].includes(newStatus) || amountToSave >= (Number(schedule.amount) || 0)) {
       removePaidFromGoogleSheets([id], 'single pay');
+    } else {
+      scheduleGoogleSheetsRefresh('single pay partial', 8000);
     }
 
     // --- DISPATCH WHATSAPP RECEIPT FOR SINGLE PAYMENT ---
@@ -1204,6 +1221,8 @@ app.post('/api/collections/batch-pay', async (req, res) => {
 
     if (paidScheduleIds.length > 0) {
       removePaidFromGoogleSheets(paidScheduleIds, 'batch pay');
+    } else if (updates.length > 0) {
+      scheduleGoogleSheetsRefresh('batch pay partial', 8000);
     }
 
     // --- AUTOMATIC WHATSAPP BILL DISPATCH TO ALL PAID MEMBERS ---
@@ -1957,6 +1976,8 @@ app.post('/api/pending-settlement/pay', async (req, res) => {
       .map(u => u.id);
     if (newlyPaidIds.length > 0) {
       removePaidFromGoogleSheets(newlyPaidIds, 'settlement');
+    } else if (updates.length > 0) {
+      scheduleGoogleSheetsRefresh('settlement partial', 8000);
     }
 
     // Check if entire loan is now fully cleared / closed
@@ -2532,6 +2553,7 @@ app.delete('/api/centers/:id', async (req, res) => {
 
     // Invalidate cache
     cache.flushAll();
+    scheduleGoogleSheetsRefresh('center deleted', 3000);
 
     res.json({
       success: true,
@@ -2626,6 +2648,27 @@ async function autoHealAll(trigger = 'manual') {
 const SYNC_STATE_FILE = path.join(__dirname, 'last_sync_date.json');
 let isGoogleSheetsSyncRunning = false;
 let lastGoogleSheetsSyncAt = 0;
+let lastSyncedSignature = null;
+let googleSheetsRefreshTimer = null;
+
+function scheduleGoogleSheetsRefresh(reason = 'change', delayMs = 8000) {
+  if (googleSheetsRefreshTimer) {
+    clearTimeout(googleSheetsRefreshTimer);
+  }
+  googleSheetsRefreshTimer = setTimeout(async () => {
+    googleSheetsRefreshTimer = null;
+    if (isGoogleSheetsSyncRunning) {
+      scheduleGoogleSheetsRefresh(`${reason}-retry`, 5000);
+      return;
+    }
+    try {
+      console.log(`[Google Sheets Sync] Debounced full refresh triggered (${reason})...`);
+      await syncAllPendingToGoogleSheets({ force: true });
+    } catch (err) {
+      console.error(`[Google Sheets Sync] Debounced refresh error (${reason}):`, err.message);
+    }
+  }, delayMs);
+}
 
 function getLastSyncDate() {
   try {
@@ -2645,7 +2688,144 @@ function setLastSyncDate(dateStr) {
   }
 }
 
-async function syncAllPendingToGoogleSheets({ force = false } = {}) {
+async function fetchNormalizedPendingRecords() {
+  const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+
+  // Fetch all unpaid pending schedules up to today using pagination (avoids Supabase 1,000-row cap)
+  const schedules = [];
+  const pageSize = 1000;
+  let from = 0;
+  while (true) {
+    const { data: page, error: schError } = await supabase
+      .from('collection_schedules')
+      .select('id, amount, status, collected_amount, scheduled_date, member_id, loan_id, center_id, center_name, member_name, week_number')
+      .lte('scheduled_date', today)
+      .not('status', 'in', '("Paid","Received","Verified")')
+      .order('scheduled_date', { ascending: true })
+      .range(from, from + pageSize - 1);
+
+    if (schError) throw schError;
+    if (!page || page.length === 0) break;
+    schedules.push(...page);
+    if (page.length < pageSize) break;
+    from += pageSize;
+  }
+
+  if (schedules.length === 0) {
+    return { today, records: [], signature: `${today}|EMPTY` };
+  }
+
+  // 1. Fetch centers for name lookup fallback
+  const { data: centers } = await supabase.from('centers').select('id, name');
+  const centerMap = {};
+  if (centers) {
+    centers.forEach(c => { centerMap[c.id] = c.name; });
+  }
+
+  // 2. Fetch associated loans for status, member_no and mobile numbers (indexed ID lookup + Name fallback)
+  const loanIds = [...new Set(schedules.map(s => s.loan_id).filter(Boolean))];
+  const missingLoanNames = [...new Set(
+    schedules.filter(s => !s.loan_id && s.member_name).map(s => s.member_name.trim())
+  )];
+
+  const loanById = {};
+  const loanByName = {};
+  const registerLoan = (l) => {
+    const info = {
+      status: l.status ? String(l.status).trim().toUpperCase() : '',
+      mobile1: l.mobile_no ? String(l.mobile_no).trim() : '',
+      mobile2: l.nominee_mobile ? String(l.nominee_mobile).trim() : '',
+      memberNo: l.members?.member_no || ''
+    };
+    loanById[l.id] = info;
+    if (l.member_name) {
+      loanByName[l.member_name.trim().toLowerCase()] = info;
+    }
+  };
+
+  for (let i = 0; i < loanIds.length; i += 500) {
+    const chunk = loanIds.slice(i, i + 500);
+    const { data: loansById } = await supabase
+      .from('loans')
+      .select('id, member_name, mobile_no, nominee_mobile, status, members(member_no)')
+      .in('id', chunk);
+    (loansById || []).forEach(registerLoan);
+  }
+
+  if (missingLoanNames.length > 0) {
+    const { data: loansByName } = await supabase
+      .from('loans')
+      .select('id, member_name, mobile_no, nominee_mobile, status, members(member_no)')
+      .in('member_name', missingLoanNames);
+    (loansByName || []).forEach(registerLoan);
+  }
+
+  // 3. Build records strictly from exact database amounts (exclude closed loans & already-billed rows)
+  const inactiveLoanStatuses = new Set(['CLOSED', 'FORECLOSED', 'SETTLED', 'CANCELLED', 'REJECTED', 'COMPLETED']);
+  const closedScheduleStatuses = new Set(['paid', 'verified', 'received']);
+  const records = [];
+
+  for (const s of schedules) {
+    const cleanStatus = s.status ? String(s.status).trim() : 'Pending';
+    if (closedScheduleStatuses.has(cleanStatus.toLowerCase())) continue;
+
+    const loanInfo = (s.loan_id ? loanById[s.loan_id] : null) ||
+                     (s.member_name ? loanByName[s.member_name.trim().toLowerCase()] : null) ||
+                     { status: '', mobile1: '', mobile2: '', memberNo: '' };
+
+    if (loanInfo.status && inactiveLoanStatuses.has(loanInfo.status)) continue;
+
+    const baseAmount = Number(s.amount) || 0;
+    const collectedAmount = Number(s.collected_amount) || 0;
+    const amountDue = baseAmount - collectedAmount;
+    if (amountDue <= 0) continue;
+
+    const schedDateStr = String(s.scheduled_date || '').split('T')[0].split(' ')[0];
+    const weekNum = Number(s.week_number) || 0;
+
+    let daysLate = 0;
+    if (schedDateStr) {
+      const sDate = new Date(schedDateStr);
+      const tDate = new Date(today);
+      daysLate = Math.max(0, Math.floor((tDate - sDate) / (1000 * 60 * 60 * 24)));
+    }
+
+    records.push({
+      pendingDate: schedDateStr,
+      daysLate,
+      centerName: String(s.center_name || centerMap[s.center_id] || '').trim(),
+      memberId: loanInfo.memberNo || String(s.member_name || '').trim(),
+      memberName: String(s.member_name || '').trim(),
+      weekNumber: weekNum || '',
+      weekLabel: weekNum ? `Week ${weekNum}` : '',
+      mobile1: loanInfo.mobile1 || '',
+      mobile2: loanInfo.mobile2 || '',
+      baseAmount,
+      collectedAmount,
+      pendingDue: amountDue,
+      status: cleanStatus,
+      scheduleId: s.id
+    });
+  }
+
+  // 4. Sort strictly Date-wise (oldest date first), then Center -> Member -> Week -> ID
+  records.sort((a, b) => {
+    const dateCmp = String(a.pendingDate).localeCompare(String(b.pendingDate));
+    if (dateCmp !== 0) return dateCmp;
+    const centerCmp = String(a.centerName).localeCompare(String(b.centerName));
+    if (centerCmp !== 0) return centerCmp;
+    const nameCmp = String(a.memberName).localeCompare(String(b.memberName));
+    if (nameCmp !== 0) return nameCmp;
+    const weekCmp = (Number(a.weekNumber) || 0) - (Number(b.weekNumber) || 0);
+    if (weekCmp !== 0) return weekCmp;
+    return Number(a.scheduleId) - Number(b.scheduleId);
+  });
+
+  const signature = `${today}|${records.map(r => `${r.scheduleId}:${r.baseAmount}:${r.collectedAmount}:${r.status}`).join(',')}`;
+  return { today, records, signature };
+}
+
+async function syncAllPendingToGoogleSheets({ force = false, prefetched = null } = {}) {
   if (isGoogleSheetsSyncRunning) {
     console.log('[Google Sheets Sync] Sync already in progress — skipping duplicate trigger.');
     return { syncedCount: 0, skipped: true, reason: 'Sync already in progress' };
@@ -2658,150 +2838,13 @@ async function syncAllPendingToGoogleSheets({ force = false } = {}) {
   isGoogleSheetsSyncRunning = true;
   try {
     console.log('[Google Sheets Sync] Starting full pending sync (exact DB values, date-wise)...');
-    const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
-
-    // Fetch all unpaid pending schedules up to today using pagination (avoids Supabase 1,000-row cap)
-    const schedules = [];
-    const pageSize = 1000;
-    let from = 0;
-    while (true) {
-      const { data: page, error: schError } = await supabase
-        .from('collection_schedules')
-        .select('id, amount, status, collected_amount, scheduled_date, member_id, loan_id, center_id, center_name, member_name, week_number')
-        .lte('scheduled_date', today)
-        .not('status', 'in', '("Paid","Received","Verified")')
-        .order('scheduled_date', { ascending: true })
-        .range(from, from + pageSize - 1);
-
-      if (schError) throw schError;
-      if (!page || page.length === 0) break;
-      schedules.push(...page);
-      if (page.length < pageSize) break;
-      from += pageSize;
-    }
-
-    if (schedules.length === 0) {
-      console.log('[Google Sheets Sync] No pending schedules found.');
-      const emptyRes = await syncToGoogleSheets('ADD_PENDING', { records: [] });
-      if (emptyRes?.ok) {
-        setLastSyncDate(today);
-        lastGoogleSheetsSyncAt = Date.now();
-      }
-      return { syncedCount: 0, synced: Boolean(emptyRes?.ok) };
-    }
-
-    // 1. Fetch centers for name lookup fallback
-    const { data: centers } = await supabase.from('centers').select('id, name');
-    const centerMap = {};
-    if (centers) {
-      centers.forEach(c => { centerMap[c.id] = c.name; });
-    }
-
-    // 2. Fetch associated loans for status, member_no and mobile numbers (indexed ID lookup + Name fallback)
-    const loanIds = [...new Set(schedules.map(s => s.loan_id).filter(Boolean))];
-    const missingLoanNames = [...new Set(
-      schedules.filter(s => !s.loan_id && s.member_name).map(s => s.member_name.trim())
-    )];
-
-    const loanById = {};
-    const loanByName = {};
-    const registerLoan = (l) => {
-      const info = {
-        status: l.status ? String(l.status).trim().toUpperCase() : '',
-        mobile1: l.mobile_no ? String(l.mobile_no).trim() : '',
-        mobile2: l.nominee_mobile ? String(l.nominee_mobile).trim() : '',
-        memberNo: l.members?.member_no || ''
-      };
-      loanById[l.id] = info;
-      if (l.member_name) {
-        loanByName[l.member_name.trim().toLowerCase()] = info;
-      }
-    };
-
-    for (let i = 0; i < loanIds.length; i += 500) {
-      const chunk = loanIds.slice(i, i + 500);
-      const { data: loansById } = await supabase
-        .from('loans')
-        .select('id, member_name, mobile_no, nominee_mobile, status, members(member_no)')
-        .in('id', chunk);
-      (loansById || []).forEach(registerLoan);
-    }
-
-    if (missingLoanNames.length > 0) {
-      const { data: loansByName } = await supabase
-        .from('loans')
-        .select('id, member_name, mobile_no, nominee_mobile, status, members(member_no)')
-        .in('member_name', missingLoanNames);
-      (loansByName || []).forEach(registerLoan);
-    }
-
-    // 3. Build records strictly from exact database amounts (exclude closed loans & already-billed rows)
-    const inactiveLoanStatuses = new Set(['CLOSED', 'CANCELLED', 'REJECTED']);
-    const records = [];
-
-    for (const s of schedules) {
-      const cleanStatus = s.status ? String(s.status).trim() : 'Pending';
-      if (['Paid', 'Verified', 'Received'].includes(cleanStatus)) continue;
-
-      const loanInfo = (s.loan_id ? loanById[s.loan_id] : null) ||
-                       (s.member_name ? loanByName[s.member_name.trim().toLowerCase()] : null) ||
-                       { status: '', mobile1: '', mobile2: '', memberNo: '' };
-
-      if (loanInfo.status && inactiveLoanStatuses.has(loanInfo.status)) continue;
-
-      const baseAmount = Number(s.amount) || 0;
-      const collectedAmount = Number(s.collected_amount) || 0;
-      // Exact database remaining balance without inflated daily penalty
-      const amountDue = baseAmount - collectedAmount;
-      if (amountDue <= 0) continue; // Skip anyone whose base schedule amount is already fully billed
-
-      const schedDateStr = String(s.scheduled_date || '').split('T')[0].split(' ')[0];
-      const weekNum = Number(s.week_number) || 0;
-
-      // Calculate days late (ethana naal kattala)
-      let daysLate = 0;
-      if (schedDateStr) {
-        const sDate = new Date(schedDateStr);
-        const tDate = new Date(today);
-        const diffTime = tDate - sDate;
-        daysLate = Math.max(0, Math.floor(diffTime / (1000 * 60 * 60 * 24)));
-      }
-
-      records.push({
-        pendingDate: schedDateStr,
-        daysLate: daysLate,
-        centerName: String(s.center_name || centerMap[s.center_id] || '').trim(),
-        memberId: loanInfo.memberNo || String(s.member_name || '').trim(),
-        memberName: String(s.member_name || '').trim(),
-        weekNumber: weekNum || '',
-        weekLabel: weekNum ? `Week ${weekNum}` : '',
-        mobile1: loanInfo.mobile1 || '',
-        mobile2: loanInfo.mobile2 || '',
-        baseAmount,
-        collectedAmount,
-        pendingDue: amountDue,
-        status: cleanStatus,
-        scheduleId: s.id
-      });
-    }
-
-    // 4. Sort strictly Date-wise (oldest date first), then deterministically by Center -> Member -> Week -> ID
-    records.sort((a, b) => {
-      const dateCmp = String(a.pendingDate).localeCompare(String(b.pendingDate));
-      if (dateCmp !== 0) return dateCmp;
-      const centerCmp = String(a.centerName).localeCompare(String(b.centerName));
-      if (centerCmp !== 0) return centerCmp;
-      const nameCmp = String(a.memberName).localeCompare(String(b.memberName));
-      if (nameCmp !== 0) return nameCmp;
-      const weekCmp = (Number(a.weekNumber) || 0) - (Number(b.weekNumber) || 0);
-      if (weekCmp !== 0) return weekCmp;
-      return Number(a.scheduleId) - Number(b.scheduleId);
-    });
+    const { today, records, signature } = prefetched || await fetchNormalizedPendingRecords();
 
     const syncRes = await syncToGoogleSheets('ADD_PENDING', { records });
     if (syncRes?.ok) {
       setLastSyncDate(today);
       lastGoogleSheetsSyncAt = Date.now();
+      lastSyncedSignature = signature;
       console.log(`[Google Sheets Sync] Synced ${records.length} pending records (strictly date-wise).`);
     } else {
       console.error(`[Google Sheets Sync] Sync failed for ${records.length} records: ${syncRes?.error || 'Unknown error'}`);
@@ -2817,7 +2860,7 @@ async function syncAllPendingToGoogleSheets({ force = false } = {}) {
   }
 }
 
-// Catch-up & watchdog function to ensure daily 6 PM sync never gets missed
+// Catch-up, drift-reconciliation & daily 6 PM sync watchdog
 async function checkAndRunDailySync(triggerSource = 'schedule') {
   try {
     if (isGoogleSheetsSyncRunning) return;
@@ -2830,17 +2873,20 @@ async function checkAndRunDailySync(triggerSource = 'schedule') {
     );
 
     const lastSync = getLastSyncDate();
+    const isDaily6PmDue = currentHourIST >= 18 && lastSync !== todayIST;
 
-    // If it's 6 PM (18:00) or later, and today's sync hasn't run yet
-    if (currentHourIST >= 18 && lastSync !== todayIST) {
-      console.log(`[Google Sheets Sync] Triggering daily 6 PM sync (source: ${triggerSource}, date: ${todayIST}, hour: ${currentHourIST})...`);
-      const res = await syncAllPendingToGoogleSheets();
+    const snapshot = await fetchNormalizedPendingRecords();
+    const hasDrifted = lastSyncedSignature === null || snapshot.signature !== lastSyncedSignature;
+
+    if (isDaily6PmDue || hasDrifted) {
+      console.log(`[Google Sheets Sync] Triggering sync (source: ${triggerSource}, daily6pm: ${isDaily6PmDue}, drifted: ${hasDrifted}, count: ${snapshot.records.length})...`);
+      const res = await syncAllPendingToGoogleSheets({ force: true, prefetched: snapshot });
       if (res.synced) {
-        console.log(`[Google Sheets Sync] Daily sync completed successfully for ${todayIST} (${res.syncedCount} records).`);
+        console.log(`[Google Sheets Sync] Sync completed successfully (${res.syncedCount} records).`);
       }
     }
   } catch (err) {
-    console.error(`[Google Sheets Sync] Daily check error (${triggerSource}):`, err.message);
+    console.error(`[Google Sheets Sync] Watchdog check error (${triggerSource}):`, err.message);
   }
 }
 
