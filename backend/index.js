@@ -495,7 +495,7 @@ async function syncScheduleSaving(schedule, totalCollectedOnSchedule, penalty = 
 async function healCenterSchedules(centerId) {
   const { data: loans } = await supabase
     .from('loans')
-    .select('id, member_name, amount_sanctioned, member_id, is_saving_plan, saving_per_week')
+    .select('id, member_name, amount_sanctioned, member_id, is_saving_plan, saving_per_week, scheme_name')
     .eq('center_id', centerId);
   if (!loans || loans.length === 0) return 0;
 
@@ -523,9 +523,13 @@ async function healCenterSchedules(centerId) {
       }
     }
 
-    // Protect Saving Plan loans from being overwritten with 12-week non-saving EMI table
+    // Protect Saving Plan loans from being overwritten with non-saving EMI table
     if (loan) {
-      const isSaving = Boolean(loan.is_saving_plan) || (Number(s.saving_amount) || 0) > 0 || (Number(s.emi_amount) || 0) > 0;
+      const isSaving = Boolean(loan.is_saving_plan) ||
+        String(loan.scheme_name || '').toLowerCase().includes('saving') ||
+        String(s.plan_name || '').toLowerCase().includes('saving') ||
+        (Number(s.saving_amount) || 0) > 0 ||
+        (Number(s.emi_amount) || 0) > 0;
       if (!isSaving) {
         const correctAmount = getEMIAmount(loan.amount_sanctioned, s.week_number);
         if (correctAmount !== null && s.amount !== correctAmount) {
@@ -2558,58 +2562,7 @@ async function autoHealAll(trigger = 'manual') {
     let totalFixed = 0;
 
     for (const center of centers) {
-      const { data: loans } = await supabase
-        .from('loans')
-        .select('id, member_name, amount_sanctioned, member_id')
-        .eq('center_id', center.id);
-      if (!loans || loans.length === 0) continue;
-
-      const loanByName = {};
-      const loanById = {};
-      loans.forEach(l => {
-        loanByName[l.member_name?.trim()?.toLowerCase()] = l;
-        loanById[l.id] = l;
-      });
-
-      const { data: schedules } = await supabase
-        .from('collection_schedules')
-        .select('id, loan_id, member_id, member_name, week_number, amount, collected_amount, status')
-        .eq('center_id', center.id);
-      if (!schedules || schedules.length === 0) continue;
-
-      let centerFixed = 0;
-      for (const s of schedules) {
-        const updates = {};
-        let loan = s.loan_id ? loanById[s.loan_id] : null;
-
-        // Fix 1: Null loan_id — match by member name
-        if (!s.loan_id) {
-          const matched = loanByName[s.member_name?.trim()?.toLowerCase()];
-          if (matched) {
-            updates.loan_id = matched.id;
-            updates.member_id = matched.member_id;
-            loan = matched;
-          }
-        }
-
-        // Fix 2: Wrong EMI amount
-        if (loan) {
-          const correctAmount = getEMIAmount(loan.amount_sanctioned, s.week_number);
-          if (correctAmount !== null && s.amount !== correctAmount) {
-            updates.amount = correctAmount;
-            // Fix collected_amount for paid weeks only if it exactly matched the old wrong amount
-            if (['Paid', 'Received', 'Verified'].includes(s.status) && s.collected_amount === s.amount) {
-              updates.collected_amount = correctAmount;
-            }
-          }
-        }
-
-        if (Object.keys(updates).length > 0) {
-          const { error } = await supabase.from('collection_schedules').update(updates).eq('id', s.id);
-          if (!error) centerFixed++;
-        }
-      }
-
+      const centerFixed = await healCenterSchedules(center.id);
       if (centerFixed > 0) {
         totalFixed += centerFixed;
         console.log(`[AutoHeal] ${center.name}: fixed ${centerFixed} record(s)`);
