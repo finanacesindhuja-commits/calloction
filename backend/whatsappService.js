@@ -27,6 +27,7 @@ class WhatsAppService {
     this.cloudRestored = false;
     this.consecutiveFailures = 0;
     this.lastError = null;
+    this.waVersion = null;
   }
 
   initSupabase() {
@@ -270,17 +271,20 @@ class WhatsAppService {
 
   async resolveWhatsAppVersion() {
     try {
-      const waWeb = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(8000) });
+      const waWeb = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(15000) });
       if (waWeb?.isLatest && Array.isArray(waWeb.version)) {
         return { version: waWeb.version, isLatest: true };
       }
-    } catch (_) {}
+    } catch (e) {
+      console.warn('[WhatsApp] fetchLatestWaWebVersion failed:', e.message);
+    }
     try {
       const baileysVer = await fetchLatestBaileysVersion();
-      if (Array.isArray(baileysVer?.version)) {
+      if (Array.isArray(baileysVer?.version) && baileysVer.version[2] > 1043857760) {
         return baileysVer;
       }
     } catch (_) {}
+    // Fallback to verified live WhatsApp Web client_revision (2.3000.1056665813)
     return { version: [2, 3000, 1056665813], isLatest: false };
   }
 
@@ -314,8 +318,9 @@ class WhatsAppService {
 
       const { state, saveCreds } = await useMultiFileAuthState(AUTH_FOLDER);
       const { version, isLatest } = await this.resolveWhatsAppVersion();
+      this.waVersion = version.join('.');
 
-      console.log(`[WhatsApp] Initializing Baileys engine (v${version.join('.')}, isLatest: ${isLatest})...`);
+      console.log(`[WhatsApp] Initializing Baileys engine (v${this.waVersion}, isLatest: ${isLatest})...`);
 
       this.connectionStatus = 'CONNECTING';
 
@@ -324,7 +329,7 @@ class WhatsAppService {
         auth: state,
         logger: pino({ level: 'silent' }),
         printQRInTerminal: false,
-        browser: Browsers.macOS('Desktop'),
+        browser: Browsers.ubuntu('Chrome'),
         syncFullHistory: false,
         markOnlineOnConnect: true,
         connectTimeoutMs: 30000,
@@ -400,7 +405,7 @@ class WhatsAppService {
             statusCode === DisconnectReason.badSession ||
             statusCode === DisconnectReason.forbidden ||
             statusCode === DisconnectReason.multideviceMismatch ||
-            statusCode === 405;
+            (statusCode === 405 && !state.creds?.registered);
 
           this.lastError = statusCode ? `Code ${statusCode}${errMsg ? ': ' + errMsg : ''}` : (errMsg || 'Connection closed');
           this.connectionStatus = 'DISCONNECTED';
@@ -729,6 +734,7 @@ class WhatsAppService {
       user: this.connectedUser,
       cloudSynced: this.cloudRestored || this.connectionStatus === 'CONNECTED',
       cloudBucket: this.supabaseBucket,
+      waVersion: this.waVersion,
       lastError: this.lastError,
       isInitializing: this.isInitializing || this.isResetting
     };
