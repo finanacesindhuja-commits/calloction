@@ -192,6 +192,7 @@ class WhatsAppService {
       if (error) {
         console.error('[WhatsApp] Failed to upload session bundle:', error.message);
       } else {
+        this.cloudRestored = true;
         console.log(`[WhatsApp] Backed up session bundle (${count} files, ${Math.round(compressed.length / 1024)} KB) to Supabase cloud.`);
       }
     } catch (err) {
@@ -228,7 +229,7 @@ class WhatsAppService {
 
   startKeepAlive() {
     this.stopKeepAlive();
-    // Conservative presence ping every 60 seconds (prevents idle timeouts without triggering spam resets)
+    // Lightweight socket check every 3 minutes (Baileys handles 25s WebSocket keepAlive pings natively)
     this.keepAliveTimer = setInterval(async () => {
       if (this.connectionStatus === 'CONNECTED' && this.sock) {
         try {
@@ -237,7 +238,7 @@ class WhatsAppService {
           // Silent ignore ping errors
         }
       }
-    }, 60000);
+    }, 180000);
   }
 
   stopKeepAlive() {
@@ -331,10 +332,10 @@ class WhatsAppService {
         printQRInTerminal: false,
         browser: Browsers.ubuntu('Chrome'),
         syncFullHistory: false,
-        markOnlineOnConnect: true,
+        markOnlineOnConnect: false,
         connectTimeoutMs: 30000,
         defaultQueryTimeoutMs: 25000,
-        keepAliveIntervalMs: 30000,
+        keepAliveIntervalMs: 25000,
         retryRequestDelayMs: 1500,
         qrTimeout: 60000,
       });
@@ -400,20 +401,20 @@ class WhatsAppService {
           this.stopKeepAlive();
           const statusCode = lastDisconnect?.error?.output?.statusCode;
           const errMsg = lastDisconnect?.error?.message || '';
+          const isRegistered = Boolean(state.creds?.registered || state.creds?.me?.id);
           const isLoggedOut = statusCode === DisconnectReason.loggedOut;
-          const isBadSession =
-            statusCode === DisconnectReason.badSession ||
+          const isFatalUnregisteredOrRejected =
             statusCode === DisconnectReason.forbidden ||
             statusCode === DisconnectReason.multideviceMismatch ||
-            (statusCode === 405 && !state.creds?.registered);
+            (!isRegistered && (statusCode === DisconnectReason.badSession || statusCode === 405));
 
           this.lastError = statusCode ? `Code ${statusCode}${errMsg ? ': ' + errMsg : ''}` : (errMsg || 'Connection closed');
           this.connectionStatus = 'DISCONNECTED';
           this.qrCodeDataUrl = null;
           this.qrGeneratedAt = null;
-          console.log(`[WhatsApp] Connection closed. StatusCode: ${statusCode}. LoggedOut: ${isLoggedOut}. Error: ${errMsg}`);
+          console.log(`[WhatsApp] Connection closed. StatusCode: ${statusCode}. Registered: ${isRegistered}. LoggedOut: ${isLoggedOut}. Error: ${errMsg}`);
 
-          if (isLoggedOut || isBadSession) {
+          if (isLoggedOut || isFatalUnregisteredOrRejected) {
             console.log(`[WhatsApp] Fatal session error (code ${statusCode}). Cleaning credentials to generate fresh QR...`);
             this.consecutiveFailures = 0;
             await this.resetAuth(false);
@@ -424,27 +425,30 @@ class WhatsAppService {
             this.consecutiveFailures = 0;
             this.scheduleReconnect(500);
           } else if (statusCode === 440) {
-            // Code 440 = connectionReplaced
+            // Code 440 = connectionReplaced - NEVER wipe a paired session; back off cleanly
             this.consecutiveFailures++;
-            if (this.consecutiveFailures >= 3) {
-              console.log('[WhatsApp] Repeated 440 connection replaced. Resetting auth for clean QR...');
+            if (!isRegistered && this.consecutiveFailures >= 3) {
+              console.log('[WhatsApp] Repeated 440 on unpaired session. Resetting auth for clean QR...');
               this.consecutiveFailures = 0;
               await this.resetAuth(false);
               this.scheduleReconnect(1500);
             } else {
-              console.log('[WhatsApp] Connection replaced (code 440). Waiting 4s before reconnecting...');
-              this.scheduleReconnect(4000);
+              const backoffMs = Math.min(30000, 5000 * this.consecutiveFailures);
+              console.log(`[WhatsApp] Connection replaced (code 440). Keeping session intact, reconnecting in ${backoffMs / 1000}s...`);
+              this.scheduleReconnect(backoffMs);
             }
           } else {
             this.consecutiveFailures++;
-            if (this.consecutiveFailures >= 3) {
-              console.log(`[WhatsApp] ${this.consecutiveFailures} consecutive failures (${this.lastError}). Clearing stale session to show fresh QR...`);
+            if (!isRegistered && this.consecutiveFailures >= 3) {
+              console.log(`[WhatsApp] ${this.consecutiveFailures} consecutive failures on unpaired session (${this.lastError}). Clearing stale files for fresh QR...`);
               this.consecutiveFailures = 0;
               await this.resetAuth(false);
               this.scheduleReconnect(1000);
             } else {
-              console.log(`[WhatsApp] Reconnecting in 2 seconds (attempt ${this.consecutiveFailures}/3)...`);
-              this.scheduleReconnect(2000);
+              // Paired session: NEVER auto-delete credentials on transient drops/timeouts! Use exponential backoff.
+              const backoffMs = Math.min(30000, 2000 * Math.pow(2, Math.min(this.consecutiveFailures - 1, 4)));
+              console.log(`[WhatsApp] Temporary disconnect (${this.lastError}). Keeping session intact, reconnecting in ${backoffMs / 1000}s (attempt ${this.consecutiveFailures})...`);
+              this.scheduleReconnect(backoffMs);
             }
           }
         }
