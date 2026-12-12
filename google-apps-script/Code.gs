@@ -111,10 +111,35 @@ function handleAddPending_(records) {
     return (Number(a.scheduleId) || 0) - (Number(b.scheduleId) || 0);
   });
 
-  // Clear sheet content safely
-  sheet.clearContents();
+  // Remove Google Sheets Tables if present so header/content writes never fail
+  try {
+    if (typeof sheet.getTables === 'function') {
+      var tables = sheet.getTables();
+      if (tables && tables.length > 0) {
+        for (var t = 0; t < tables.length; t++) {
+          tables[t].convertToRange();
+        }
+      }
+    }
+  } catch (tableErr) {
+    Logger.log('Table convert skipped: ' + tableErr);
+  }
 
-  // Write Header Row
+  // Safely clear only rows 2..lastRow first (safe even if a Table still exists!)
+  var prevLastRow = sheet.getLastRow();
+  var prevLastCol = Math.max(SHEET_HEADERS.length, sheet.getLastColumn());
+  if (prevLastRow >= 2) {
+    sheet.getRange(2, 1, prevLastRow - 1, prevLastCol).clearContent();
+  }
+
+  // Clear any extra header cells beyond our 13 columns (e.g. Column 14, Column 15) if not a Table
+  try {
+    if (prevLastCol > SHEET_HEADERS.length) {
+      sheet.getRange(1, SHEET_HEADERS.length + 1, 1, prevLastCol - SHEET_HEADERS.length).clearContent();
+    }
+  } catch (extraColErr) {}
+
+  // Write Header Row directly without clearing row 1 (prevents Table header cell error)
   const headerRange = sheet.getRange(1, 1, 1, SHEET_HEADERS.length);
   headerRange.setValues([SHEET_HEADERS]);
   try {

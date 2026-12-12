@@ -2895,6 +2895,12 @@ app.post('/api/admin/sync-sheets', async (req, res) => {
   try {
     const force = req.body?.force === true || req.query?.force === 'true';
     const result = await syncAllPendingToGoogleSheets({ force });
+    if (!result.synced && !result.skipped) {
+      return res.status(502).json({
+        message: 'Google Sheets sync failed',
+        ...result
+      });
+    }
     res.json({ message: 'Google Sheets sync completed successfully', ...result });
   } catch (err) {
     res.status(500).json({ error: err.message });
