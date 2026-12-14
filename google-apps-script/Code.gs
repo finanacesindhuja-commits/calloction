@@ -91,7 +91,7 @@ function handleAddPending_(records) {
     const st = String(r.status || '').trim().toLowerCase();
     if (st === 'paid' || st === 'received' || st === 'verified') return false;
     if (dueAmt <= 0) return false;
-    const pDate = String(r.pendingDate || '').trim();
+    const pDate = String(r.pendingDate || '').trim().split('T')[0].split(' ')[0];
     if (!allowToday && pDate && pDate >= todayStr) return false;
     return true;
   });
