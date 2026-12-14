@@ -8,6 +8,7 @@ const zlib = require('zlib');
 
 const AUTH_FOLDER = path.join(__dirname, 'auth_info_baileys');
 const SESSION_BUNDLE_FILE = 'session_bundle.json.gz';
+const LOGO_PATH = path.join(__dirname, 'assets', 'sindhuja-logo.jpg');
 
 class WhatsAppService {
   constructor() {
@@ -28,6 +29,19 @@ class WhatsAppService {
     this.consecutiveFailures = 0;
     this.lastError = null;
     this.waVersion = null;
+    this.logoBuffer = null;
+  }
+
+  getLogoBuffer() {
+    if (this.logoBuffer) return this.logoBuffer;
+    try {
+      if (fs.existsSync(LOGO_PATH)) {
+        this.logoBuffer = fs.readFileSync(LOGO_PATH);
+      }
+    } catch (e) {
+      console.error('[WhatsApp] Failed to load receipt logo:', e.message);
+    }
+    return this.logoBuffer;
   }
 
   initSupabase() {
@@ -534,7 +548,7 @@ class WhatsAppService {
     return clean.length >= 10 ? clean : null;
   }
 
-  async sendMessage(rawPhone, text) {
+  async sendMessage(rawPhone, text, options = {}) {
     const formattedPhone = this.formatPhoneNumber(rawPhone);
     if (!formattedPhone) {
       return { success: false, error: 'Invalid phone number: ' + rawPhone };
@@ -562,12 +576,39 @@ class WhatsAppService {
         // If onWhatsApp lookup fails transiently, continue to attempt sendMessage
       }
 
-      // Protect with a strict 10-second timeout so message sending never blocks server threads
-      const sendPromise = this.sock.sendMessage(jid, { text });
-      const timeoutPromise = new Promise((_, reject) =>
-        setTimeout(() => reject(new Error('WhatsApp send timeout (10s)')), 10000)
-      );
-      const result = await Promise.race([sendPromise, timeoutPromise]);
+      const sendWithTimeout = (payload, ms = 15000) => {
+        const p = this.sock.sendMessage(jid, payload);
+        const t = new Promise((_, reject) => setTimeout(() => reject(new Error(`WhatsApp send timeout (${ms / 1000}s)`)), ms));
+        return Promise.race([p, t]);
+      };
+
+      const logoBuf = options.withLogo === false ? null : this.getLogoBuffer();
+      if (logoBuf) {
+        try {
+          if (String(text || '').length <= 1024) {
+            // Send logo image right above the receipt text as one unified branded WhatsApp message
+            const result = await sendWithTimeout({
+              image: logoBuf,
+              caption: text,
+              mimetype: 'image/jpeg'
+            }, 15000);
+            return { success: true, messageId: result?.key?.id };
+          } else {
+            // For very long multi-week receipts, send logo header first then full receipt text
+            await sendWithTimeout({
+              image: logoBuf,
+              caption: '✨ *SINDHUJA FINANCE*',
+              mimetype: 'image/jpeg'
+            }, 15000);
+            const result = await sendWithTimeout({ text }, 10000);
+            return { success: true, messageId: result?.key?.id };
+          }
+        } catch (imgErr) {
+          console.warn(`[WhatsApp] Logo send fallback to text for ${formattedPhone}:`, imgErr.message);
+        }
+      }
+
+      const result = await sendWithTimeout({ text }, 10000);
       return { success: true, messageId: result?.key?.id };
     } catch (err) {
       console.error(`[WhatsApp] Error sending to ${formattedPhone}:`, err.message);
