@@ -4,7 +4,7 @@ import {
   FaCalendarCheck, FaPercentage, FaMoneyBillWave, FaArrowRight, 
   FaUserCheck, FaInfoCircle, FaTimes, FaShieldAlt, FaPhoneAlt, FaHistory, FaReceipt
 } from 'react-icons/fa';
-import API_URL, { LOAN_APP_URL } from '../apiConfig';
+import API_URL, { isLoanAppAvailable, openLoanApp } from '../apiConfig';
 import SuccessCelebrationModal from '../components/SuccessCelebrationModal';
 
 export default function Foreclosure() {
@@ -144,12 +144,15 @@ export default function Foreclosure() {
         setNotification({
           type: 'success',
           title: 'Loan Foreclosed & Closed!',
-          message: `Loan for ${closedLoan.member_name} has been closed completely. Would you like to apply for their next loan now?`,
-          actionBtn: 'Apply New Loan',
-          action: () => {
-            const loanAppUrl = `${LOAN_APP_URL}/centers?auto_center_id=${closedLoan.center_id}&auto_member_id=${closedLoan.member_id}`;
-            window.location.href = loanAppUrl;
-          }
+          message: isLoanAppAvailable
+            ? `Loan for ${closedLoan.member_name} has been closed completely. Would you like to apply for their next loan now?`
+            : `Loan for ${closedLoan.member_name} has been closed completely.`,
+          ...(isLoanAppAvailable
+            ? {
+                actionBtn: 'Apply New Loan',
+                action: () => openLoanApp(closedLoan.center_id, closedLoan.member_id)
+              }
+            : {})
         });
       } else {
         setNotification({ type: 'error', message: data.error || 'Failed to complete foreclosure' });

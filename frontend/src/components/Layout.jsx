@@ -74,7 +74,7 @@ export default function Layout({ children }) {
   return (
     <div className="min-h-screen w-full flex bg-[#0a0f1c] text-slate-200">
       {/* Sliding Sidebar for Mobile / Permanent for Desktop */}
-      <aside className={`fixed top-0 left-0 h-full w-80 bg-[#0f172a] border-r border-white/5 z-50 transform transition-transform duration-300 ease-out shadow-2xl flex flex-col lg:translate-x-0 ${isSidebarOpen ? 'translate-x-0' : '-translate-x-full'}`}>
+      <aside className={`fixed top-0 left-0 h-full w-80 max-w-[85vw] bg-[#0f172a] border-r border-white/5 z-50 transform transition-transform duration-300 ease-out shadow-2xl flex flex-col lg:translate-x-0 ${isSidebarOpen ? 'translate-x-0' : '-translate-x-full'}`}>
         {/* Sidebar Header - User Info */}
         <div className="p-6 border-b border-white/5">
           <div className="flex items-center justify-between mb-6">

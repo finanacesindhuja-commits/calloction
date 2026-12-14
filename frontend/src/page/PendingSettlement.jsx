@@ -5,7 +5,7 @@ import {
   FaCalendarAlt, FaTimes, FaShieldAlt, FaReceipt, FaArrowRight,
   FaCheck, FaUndo, FaPercentage, FaHistory, FaHandHoldingUsd
 } from 'react-icons/fa';
-import API_URL, { LOAN_APP_URL } from '../apiConfig';
+import API_URL, { isLoanAppAvailable, openLoanApp } from '../apiConfig';
 import SuccessCelebrationModal from '../components/SuccessCelebrationModal';
 
 export default function PendingSettlement() {
@@ -272,12 +272,15 @@ export default function PendingSettlement() {
           setNotification({
             type: 'success',
             title: 'All Dues Cleared & Loan Completed!',
-            message: `Entire loan for ${data.closedLoan.member_name} is now paid in full! Would you like to apply for their next loan?`,
-            actionBtn: 'Apply Next Loan',
-            action: () => {
-              const url = `${LOAN_APP_URL}/centers?auto_center_id=${data.closedLoan.center_id}&auto_member_id=${data.closedLoan.member_id}`;
-              window.location.href = url;
-            }
+            message: isLoanAppAvailable
+              ? `Entire loan for ${data.closedLoan.member_name} is now paid in full! Would you like to apply for their next loan?`
+              : `Entire loan for ${data.closedLoan.member_name} is now paid in full!`,
+            ...(isLoanAppAvailable
+              ? {
+                  actionBtn: 'Apply Next Loan',
+                  action: () => openLoanApp(data.closedLoan.center_id, data.closedLoan.member_id)
+                }
+              : {})
           });
         } else {
           setNotification({
@@ -639,7 +642,7 @@ export default function PendingSettlement() {
                                 <button
                                   onClick={() => {
                                     setSelectedScheduleIds([sch.id]);
-                                    recalculateTarget([sch.id], waivePenalty);
+                                    recalculateTarget([sch.id], waiverPercentage);
                                     setActiveModalTab('settle');
                                   }}
                                   className="px-3 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500 text-amber-300 hover:text-slate-950 font-bold text-xs transition-all flex items-center gap-1 shadow-sm"
@@ -660,7 +663,7 @@ export default function PendingSettlement() {
                           onClick={() => {
                             const allIds = detailData.pendingSchedules.map(s => s.id);
                             setSelectedScheduleIds(allIds);
-                            recalculateTarget(allIds, waivePenalty);
+                            recalculateTarget(allIds, waiverPercentage);
                             setActiveModalTab('settle');
                           }}
                           className="flex-1 py-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs uppercase tracking-wider transition-all flex items-center justify-center gap-2"

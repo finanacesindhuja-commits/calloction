@@ -81,7 +81,7 @@ export default function Login() {
         localStorage.setItem('staffId', data.staffId);
         localStorage.setItem('name', data.name);
         localStorage.setItem('branch', data.branch || '');
-        navigate('/collections');
+        navigate('/collections', { replace: true });
       } else {
         setError(data.message || 'Invalid credentials.');
       }
