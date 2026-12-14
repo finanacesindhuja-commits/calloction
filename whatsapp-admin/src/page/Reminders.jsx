@@ -28,6 +28,7 @@ export default function Reminders() {
   const [selectedStaffId, setSelectedStaffId] = useState('');
   const [selectedCenterId, setSelectedCenterId] = useState('');
   const [includeTodayOverride, setIncludeTodayOverride] = useState(null);
+  const [onlyPartial, setOnlyPartial] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
 
   // Schedule config form
@@ -52,6 +53,7 @@ export default function Reminders() {
       if (selectedStaffId) params.set('staffId', selectedStaffId);
       if (selectedCenterId) params.set('centerId', selectedCenterId);
       if (includeTodayOverride !== null) params.set('includeToday', String(includeTodayOverride));
+      if (onlyPartial) params.set('onlyPartial', 'true');
       const qs = params.toString();
       const res = await fetch(`${API_URL}/api/reminders/overview${qs ? `?${qs}` : ''}`);
       const data = await res.json();
@@ -69,7 +71,7 @@ export default function Reminders() {
       setLoading(false);
       setRefreshing(false);
     }
-  }, [selectedStaffId, selectedCenterId, includeTodayOverride, configDirty]);
+  }, [selectedStaffId, selectedCenterId, includeTodayOverride, onlyPartial, configDirty]);
 
   useEffect(() => {
     fetchOverview(false);
@@ -162,7 +164,8 @@ export default function Reminders() {
         force: slot !== 'manual',
         async: true,
         staffId: selectedStaffId || null,
-        centerId: selectedCenterId || null
+        centerId: selectedCenterId || null,
+        onlyPartial
       };
       if (includeTodayOverride !== null) {
         payload.includeToday = includeTodayOverride;
@@ -480,7 +483,11 @@ export default function Reminders() {
         <div className="bg-white/[0.03] border border-white/10 rounded-2xl p-4">
           <p className="text-[10px] font-black uppercase tracking-wider text-slate-400">Pending EMI Total</p>
           <p className="text-2xl font-black text-blue-400 mt-1 font-mono">₹{(overview?.summary?.totalEMI || 0).toLocaleString('en-IN')}</p>
-          <p className="text-[10px] text-slate-500 mt-0.5">Unpaid installment arrears</p>
+          <p className="text-[10px] text-slate-400 mt-0.5">
+            {overview?.summary?.partialCount > 0
+              ? `${overview.summary.partialCount} partial paid (₹${(overview.summary.totalPartialPaid || 0).toLocaleString('en-IN')})`
+              : 'Unpaid installment arrears'}
+          </p>
         </div>
         <div className="bg-white/[0.03] border border-white/10 rounded-2xl p-4">
           <p className="text-[10px] font-black uppercase tracking-wider text-amber-400">Late Penalty Total</p>
@@ -528,6 +535,19 @@ export default function Reminders() {
               </option>
             ))}
           </select>
+
+          {/* Partial Paid Filter */}
+          <button
+            onClick={() => setOnlyPartial(prev => !prev)}
+            className={`px-3 py-2 rounded-xl border text-[11px] font-bold transition-all ${
+              onlyPartial
+                ? 'bg-sky-500/20 border-sky-500/40 text-sky-300'
+                : 'bg-slate-900 border-white/10 text-slate-400 hover:text-white'
+            }`}
+            title="Show and send reminders only for members with partial payments"
+          >
+            {onlyPartial ? '✓ Partial Paid Only' : `Partial Paid (${overview?.summary?.partialCount || 0})`}
+          </button>
 
           {/* Cutoff Toggle */}
           <button
@@ -585,6 +605,11 @@ export default function Reminders() {
                       <span className="px-2 py-0.5 rounded bg-blue-500/10 text-blue-300 text-[10px] font-bold uppercase">
                         {item.centerName}
                       </span>
+                      {item.hasPartialPayment && (
+                        <span className="px-2 py-0.5 rounded bg-sky-500/15 border border-sky-500/30 text-sky-300 text-[10px] font-black uppercase">
+                          Partial Paid
+                        </span>
+                      )}
                     </div>
                     <h3 className="text-base font-black text-white uppercase truncate">{item.memberName}</h3>
                     <p className="text-[11px] text-slate-400 font-mono mt-0.5">
@@ -606,8 +631,20 @@ export default function Reminders() {
                       {item.pendingWeeksCount} wks ({item.daysLate}d late)
                     </span>
                   </div>
+                  {item.partialPaidTotal > 0 && (
+                    <>
+                      <div className="flex justify-between">
+                        <span className="text-slate-400">Schedule Total:</span>
+                        <span className="font-mono text-slate-300">₹{(item.scheduledEMITotal || 0).toLocaleString('en-IN')}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-sky-400">Partial Paid:</span>
+                        <span className="font-mono font-bold text-sky-400">- ₹{item.partialPaidTotal.toLocaleString('en-IN')}</span>
+                      </div>
+                    </>
+                  )}
                   <div className="flex justify-between">
-                    <span className="text-slate-400">Pending EMI:</span>
+                    <span className="text-slate-400">{item.partialPaidTotal > 0 ? 'Balance EMI:' : 'Pending EMI:'}</span>
                     <span className="font-mono font-bold text-white">₹{item.pendingEMITotal.toLocaleString('en-IN')}</span>
                   </div>
                   <div className="flex justify-between">

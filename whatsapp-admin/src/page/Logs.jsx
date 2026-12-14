@@ -141,6 +141,9 @@ export default function Logs() {
                                   <span className="font-bold text-white">{r.memberName}</span>
                                   <span className="text-slate-400 ml-1.5">({r.centerName})</span>
                                   <span className="text-slate-500 ml-1.5 font-mono">₹{Number(r.totalPendingDue || 0).toLocaleString('en-IN')}</span>
+                                  {r.partialPaidTotal > 0 && (
+                                    <span className="text-sky-400 ml-1.5 font-mono">(Partial Paid: ₹{Number(r.partialPaidTotal).toLocaleString('en-IN')})</span>
+                                  )}
                                 </div>
                                 <div className="flex items-center gap-2 font-mono">
                                   <span className="text-slate-400">{r.phone}{r.sentToNominee ? ' (Nominee)' : ''}</span>

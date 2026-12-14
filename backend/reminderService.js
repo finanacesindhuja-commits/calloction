@@ -277,7 +277,8 @@ function createReminderService({ supabase, whatsappService, getTodayIST, getPena
       staffId = null,
       centerId = null,
       loanId = null,
-      includeToday = null
+      includeToday = null,
+      onlyPartial = false
     } = {}) {
       const { dateIST, hour } = this.getNowIST();
       // For individual loanId manual checks, include today's dues by default so it matches Pending Settlement screen.
@@ -396,23 +397,33 @@ function createReminderService({ supabase, whatsappService, getTodayIST, getPena
         if (INACTIVE_LOAN_STATUSES.has(loanStatus)) continue;
 
         const schs = loanScheduleMap[loan.id] || [];
+        let scheduledEMITotal = 0;
+        let partialPaidTotal = 0;
         let pendingEMITotal = 0;
         let totalPenalty = 0;
         let maxDaysLate = 0;
         const weeks = [];
+        const partialWeeks = [];
         let oldestPendingDate = null;
 
         for (const s of schs) {
           const schedDateStr = String(s.scheduled_date || '').split('T')[0].split(' ')[0];
-          const remEMI = Math.max(0, Number(s.amount) - (Number(s.collected_amount) || 0));
+          const schedAmt = Math.max(0, Number(s.amount) || 0);
+          const collectedAmt = Math.max(0, Number(s.collected_amount) || 0);
+          const remEMI = Math.max(0, schedAmt - collectedAmt);
           const penalty = getPenalty(schedDateStr, s.status);
           if (remEMI + penalty <= 0) continue;
 
+          const isPartialSch = collectedAmt > 0 || String(s.status || '').trim().toLowerCase() === 'partial';
+          scheduledEMITotal += schedAmt;
+          partialPaidTotal += Math.min(schedAmt, collectedAmt);
           pendingEMITotal += remEMI;
           totalPenalty += penalty;
 
-          if (s.week_number && !weeks.includes(Number(s.week_number))) {
-            weeks.push(Number(s.week_number));
+          if (s.week_number) {
+            const wk = Number(s.week_number);
+            if (!weeks.includes(wk)) weeks.push(wk);
+            if (isPartialSch && !partialWeeks.includes(wk)) partialWeeks.push(wk);
           }
           if (schedDateStr) {
             if (!oldestPendingDate || schedDateStr < oldestPendingDate) {
@@ -426,12 +437,18 @@ function createReminderService({ supabase, whatsappService, getTodayIST, getPena
         const totalPendingDue = pendingEMITotal + totalPenalty;
         if (totalPendingDue <= 0) continue;
 
+        const hasPartialPayment = partialPaidTotal > 0 || partialWeeks.length > 0;
+        if (onlyPartial && !hasPartialPayment) {
+          continue;
+        }
+
         const roInfo = resolveRO(loan.center_id, loan.staff_id, loan.staff_name);
         if (staffFilterUpper && String(roInfo.roStaffId || '').trim().toUpperCase() !== staffFilterUpper) {
           continue;
         }
 
         weeks.sort((a, b) => a - b);
+        partialWeeks.sort((a, b) => a - b);
         const centerName = loan.centers?.name || centerMap[loan.center_id]?.name || schs[0]?.center_name || 'N/A';
         const memberNo = loan.members?.member_no || 'N/A';
         const mobileNo = loan.mobile_no ? String(loan.mobile_no).trim() : '';
@@ -454,6 +471,10 @@ function createReminderService({ supabase, whatsappService, getTodayIST, getPena
           hasValidPhone,
           pendingWeeksCount: weeks.length || schs.length,
           weeks,
+          partialWeeks,
+          hasPartialPayment,
+          scheduledEMITotal,
+          partialPaidTotal,
           oldestPendingDate,
           daysLate: maxDaysLate,
           pendingEMITotal,
@@ -497,20 +518,49 @@ function createReminderService({ supabase, whatsappService, getTodayIST, getPena
       let totalEMI = 0;
       let totalPenalty = 0;
       let totalDue = 0;
+      let totalPartialPaid = 0;
+      let partialCount = 0;
       let reachableCount = 0;
       for (const t of targets) {
         totalEMI += Number(t.pendingEMITotal) || 0;
         totalPenalty += Number(t.totalPenalty) || 0;
         totalDue += Number(t.totalPendingDue) || 0;
+        totalPartialPaid += Number(t.partialPaidTotal) || 0;
+        if (t.hasPartialPayment) partialCount++;
         if (t.hasValidPhone) reachableCount++;
       }
       return {
         memberCount: targets.length,
         reachableCount,
         missingPhoneCount: targets.length - reachableCount,
+        partialCount,
+        totalPartialPaid,
         totalEMI,
         totalPenalty,
         totalDue
+      };
+    }
+
+    buildReminderEntry(target, sendRes) {
+      return {
+        loanId: target.loanId,
+        memberNo: target.memberNo,
+        memberName: target.memberName,
+        centerName: target.centerName,
+        roStaffId: target.roStaffId,
+        roName: target.roName,
+        roMobile: target.roMobile,
+        hasPartialPayment: Boolean(target.hasPartialPayment),
+        partialPaidTotal: Number(target.partialPaidTotal) || 0,
+        pendingEMITotal: target.pendingEMITotal,
+        totalPenalty: target.totalPenalty,
+        totalPendingDue: target.totalPendingDue,
+        phone: sendRes.phone || target.mobileNo || target.nomineeMobile || '',
+        sentToNominee: Boolean(sendRes.sentToNominee),
+        success: Boolean(sendRes.success),
+        messageId: sendRes.messageId || null,
+        error: sendRes.error || null,
+        sentAt: new Date().toISOString()
       };
     }
 
@@ -535,24 +585,7 @@ function createReminderService({ supabase, whatsappService, getTodayIST, getPena
         messageText: target.messagePreview
       });
 
-      const entry = {
-        loanId: target.loanId,
-        memberNo: target.memberNo,
-        memberName: target.memberName,
-        centerName: target.centerName,
-        roStaffId: target.roStaffId,
-        roName: target.roName,
-        roMobile: target.roMobile,
-        pendingEMITotal: target.pendingEMITotal,
-        totalPenalty: target.totalPenalty,
-        totalPendingDue: target.totalPendingDue,
-        phone: sendRes.phone || target.mobileNo || target.nomineeMobile || '',
-        sentToNominee: Boolean(sendRes.sentToNominee),
-        success: Boolean(sendRes.success),
-        messageId: sendRes.messageId || null,
-        error: sendRes.error || null,
-        sentAt: new Date().toISOString()
-      };
+      const entry = this.buildReminderEntry(target, sendRes);
 
       const dayState = await this.getDayState(dateIST, true);
       dayState.manualRuns.unshift({
@@ -582,6 +615,7 @@ function createReminderService({ supabase, whatsappService, getTodayIST, getPena
       staffId = null,
       centerId = null,
       includeToday = null,
+      onlyPartial = false,
       asyncRun = false
     } = {}) {
       if (this.isBatchRunning) {
@@ -640,7 +674,8 @@ function createReminderService({ supabase, whatsappService, getTodayIST, getPena
         const snapshot = await this.getPendingReminderTargets({
           staffId,
           centerId,
-          includeToday
+          includeToday,
+          onlyPartial
         });
         const targets = snapshot.targets || [];
         const alreadySentInSlot = isScheduledSlot && !force
@@ -718,24 +753,7 @@ function createReminderService({ supabase, whatsappService, getTodayIST, getPena
                 messageText: target.messagePreview
               });
 
-              const entry = {
-                loanId: target.loanId,
-                memberNo: target.memberNo,
-                memberName: target.memberName,
-                centerName: target.centerName,
-                roStaffId: target.roStaffId,
-                roName: target.roName,
-                roMobile: target.roMobile,
-                pendingEMITotal: target.pendingEMITotal,
-                totalPenalty: target.totalPenalty,
-                totalPendingDue: target.totalPendingDue,
-                phone: sendRes.phone || target.mobileNo || target.nomineeMobile || '',
-                sentToNominee: Boolean(sendRes.sentToNominee),
-                success: Boolean(sendRes.success),
-                messageId: sendRes.messageId || null,
-                error: sendRes.error || null,
-                sentAt: new Date().toISOString()
-              };
+              const entry = this.buildReminderEntry(target, sendRes);
 
               newResults.push(entry);
               this.progress.processed = i + 1;
@@ -871,12 +889,12 @@ function createReminderService({ supabase, whatsappService, getTodayIST, getPena
       }
     }
 
-    async getOverview({ staffId = null, centerId = null, includeToday = null } = {}) {
+    async getOverview({ staffId = null, centerId = null, includeToday = null, onlyPartial = false } = {}) {
       const { dateIST, hour, hhmm } = this.getNowIST();
       const [config, dayState, snapshot] = await Promise.all([
         this.getConfig(true),
         this.getDayState(dateIST, true),
-        this.getPendingReminderTargets({ staffId, centerId, includeToday })
+        this.getPendingReminderTargets({ staffId, centerId, includeToday, onlyPartial })
       ]);
 
       const remindedTodayMap = this.getTodayRemindedMap(dayState);

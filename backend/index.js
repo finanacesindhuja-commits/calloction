@@ -232,12 +232,13 @@ app.post('/api/whatsapp/test', async (req, res) => {
 // ============================================================
 app.get('/api/reminders/overview', async (req, res) => {
   try {
-    const { staffId, centerId, includeToday } = req.query;
+    const { staffId, centerId, includeToday, onlyPartial } = req.query;
     const includeFlag = includeToday !== undefined ? includeToday === 'true' : null;
     const overview = await reminderService.getOverview({
       staffId: staffId || null,
       centerId: centerId || null,
-      includeToday: includeFlag
+      includeToday: includeFlag,
+      onlyPartial: onlyPartial === 'true'
     });
     res.json(overview);
   } catch (err) {
@@ -288,6 +289,7 @@ app.post('/api/reminders/run', async (req, res) => {
     const includeToday = body.includeToday !== undefined
       ? Boolean(body.includeToday)
       : (req.query.includeToday !== undefined ? req.query.includeToday === 'true' : null);
+    const onlyPartial = body.onlyPartial === true || req.query.onlyPartial === 'true';
     const asyncRun = body.async === true || req.query.async === 'true';
 
     const result = await reminderService.runReminderBatch({
@@ -297,6 +299,7 @@ app.post('/api/reminders/run', async (req, res) => {
       staffId,
       centerId,
       includeToday,
+      onlyPartial,
       asyncRun
     });
 

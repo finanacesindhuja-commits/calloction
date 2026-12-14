@@ -887,6 +887,10 @@ class WhatsAppService {
     memberNo,
     centerName,
     weeks,
+    partialWeeks,
+    hasPartialPayment,
+    scheduledEMITotal,
+    partialPaidTotal,
     daysLate,
     pendingEMITotal,
     totalPenalty,
@@ -897,21 +901,30 @@ class WhatsAppService {
     const weekList = Array.isArray(weeks)
       ? [...new Set(weeks.map(Number).filter(n => !Number.isNaN(n) && n > 0))].sort((a, b) => a - b)
       : [];
+    const partialSet = new Set(
+      Array.isArray(partialWeeks)
+        ? partialWeeks.map(Number).filter(n => !Number.isNaN(n) && n > 0)
+        : []
+    );
 
     let weeksText = '';
     if (weekList.length > 0 && weekList.length <= 6) {
-      weeksText = `${weekList.length} ${weekList.length === 1 ? 'Week' : 'Weeks'} (${weekList.map(w => `W${w}`).join(', ')})`;
+      weeksText = `${weekList.length} ${weekList.length === 1 ? 'Week' : 'Weeks'} (${weekList.map(w => (partialSet.has(w) ? `W${w} Partial` : `W${w}`)).join(', ')})`;
     } else if (weekList.length > 6) {
-      weeksText = `${weekList.length} Weeks (W${weekList[0]} - W${weekList[weekList.length - 1]})`;
+      const partialNote = partialSet.size > 0 ? ` • ${partialSet.size} Partial` : '';
+      weeksText = `${weekList.length} Weeks (W${weekList[0]} - W${weekList[weekList.length - 1]}${partialNote})`;
     }
 
     const emiVal = Math.max(0, Number(pendingEMITotal) || 0);
+    const partialPaidVal = Math.max(0, Number(partialPaidTotal) || 0);
+    const scheduledVal = Math.max(emiVal + partialPaidVal, Number(scheduledEMITotal) || 0);
+    const isPartial = Boolean(hasPartialPayment || partialPaidVal > 0);
     const penaltyVal = Math.max(0, Number(totalPenalty) || 0);
     const totalVal = Math.max(0, Number(totalPendingDue) || (emiVal + penaltyVal));
     const roDisplayPhone = this.formatDisplayPhone(roMobile);
 
     const lines = [
-      `🔔 *SINDHUJA FINANCE - PAYMENT REMINDER*`,
+      `🔔 *SINDHUJA FINANCE - ${isPartial ? 'PARTIAL BALANCE REMINDER' : 'PAYMENT REMINDER'}*`,
       `━━━━━━━━━━━━━━━━━━━━`,
       `👤 *Name:* ${memberName || 'Member'}`,
       memberNo && memberNo !== 'N/A' ? `🔢 *Member No:* ${memberNo}` : null,
@@ -919,7 +932,11 @@ class WhatsAppService {
       weeksText ? `📆 *Pending Weeks:* ${weeksText}` : null,
       Number(daysLate) > 0 ? `⏳ *Overdue:* ${Number(daysLate)} ${Number(daysLate) === 1 ? 'Day' : 'Days'}` : null,
       `━━━━━━━━━━━━━━━━━━━━`,
-      `💵 *Pending EMI (நிலுவை தவணை):* ₹${emiVal.toLocaleString('en-IN')}`,
+      partialPaidVal > 0 ? `🧾 *Total Schedule EMI (மொத்த தவணை):* ₹${scheduledVal.toLocaleString('en-IN')}` : null,
+      partialPaidVal > 0 ? `✅ *Partial Paid (பகுதி செலுத்தியது):* ₹${partialPaidVal.toLocaleString('en-IN')}` : null,
+      partialPaidVal > 0
+        ? `💵 *Balance Pending EMI (மீதி நிலுவை):* ₹${emiVal.toLocaleString('en-IN')}`
+        : `💵 *Pending EMI (நிலுவை தவணை):* ₹${emiVal.toLocaleString('en-IN')}`,
       penaltyVal > 0
         ? `⚠️ *Late Penalty (அபராதம் ₹20/day):* ₹${penaltyVal.toLocaleString('en-IN')}`
         : `⚠️ *Late Penalty (அபராதம்):* ₹0`,
@@ -928,8 +945,12 @@ class WhatsAppService {
       roName ? `👨‍💼 *RO Name:* ${roName}` : null,
       roDisplayPhone ? `📞 *RO Number:* ${roDisplayPhone}` : null,
       `━━━━━━━━━━━━━━━━━━━━`,
-      `🙏 தயவுசெய்து நிலுவைத் தொகையை உடனடியாக செலுத்தவும். விவரங்களுக்கு உங்கள் RO-ஐ தொடர்பு கொள்ளவும்.`,
-      `Please pay your pending due at the earliest and contact your RO.`
+      partialPaidVal > 0
+        ? `🙏 பகுதி தொகை செலுத்தியதற்கு நன்றி. மீதி நிலுவைத் தொகையை விரைவில் செலுத்தவும்.`
+        : `🙏 தயவுசெய்து நிலுவைத் தொகையை உடனடியாக செலுத்தவும். விவரங்களுக்கு உங்கள் RO-ஐ தொடர்பு கொள்ளவும்.`,
+      partialPaidVal > 0
+        ? `Thank you for your partial payment. Please clear the remaining balance at the earliest.`
+        : `Please pay your pending due at the earliest and contact your RO.`
     ].filter(Boolean);
 
     return lines.join('\n');
