@@ -51,6 +51,7 @@ function createReminderService({ supabase, whatsappService, getTodayIST, getPena
     constructor() {
       this.bucketReady = false;
       this.configCache = null;
+      this.lastConfigSyncAt = 0;
       this.dayStateCache = new Map();
       this.isBatchRunning = false;
       this.progress = {
@@ -172,6 +173,7 @@ function createReminderService({ supabase, whatsappService, getTodayIST, getPena
       if (!isValidHHMM(merged.morningTime)) merged.morningTime = DEFAULT_CONFIG.morningTime;
       if (!isValidHHMM(merged.eveningTime)) merged.eveningTime = DEFAULT_CONFIG.eveningTime;
       this.configCache = merged;
+      this.lastConfigSyncAt = Date.now();
       return merged;
     }
 
@@ -207,6 +209,7 @@ function createReminderService({ supabase, whatsappService, getTodayIST, getPena
 
       next.updatedAt = new Date().toISOString();
       this.configCache = next;
+      this.lastConfigSyncAt = Date.now();
       await this.uploadJson(CONFIG_OBJECT, next);
       return next;
     }
@@ -630,7 +633,7 @@ function createReminderService({ supabase, whatsappService, getTodayIST, getPena
       let handedOffToBackground = false;
 
       try {
-        const { dateIST } = this.getNowIST();
+        const { dateIST, totalMinutes } = this.getNowIST();
         const config = await this.getConfig(true);
         const isScheduledSlot = slot === 'morning' || slot === 'evening';
 
@@ -640,6 +643,19 @@ function createReminderService({ supabase, whatsappService, getTodayIST, getPena
             skipped: true,
             reason: 'Automatic daily reminders are paused in settings'
           };
+        }
+
+        // External backup triggers (e.g. GitHub Actions) must respect custom UI Morning/Evening times
+        if (isScheduledSlot && !force && source === 'github-actions') {
+          const targetMins = parseTimeToMinutes(slot === 'morning' ? config.morningTime : config.eveningTime);
+          const windowMins = Number(config.catchUpWindowMinutes) || 90;
+          if (targetMins !== null && (totalMinutes < targetMins || totalMinutes > targetMins + windowMins)) {
+            return {
+              started: false,
+              skipped: true,
+              reason: `Outside configured ${slot} window (${slot === 'morning' ? config.morningTime : config.eveningTime} IST)`
+            };
+          }
         }
 
         const dayState = await this.getDayState(dateIST, true);
@@ -671,10 +687,14 @@ function createReminderService({ supabase, whatsappService, getTodayIST, getPena
           };
         }
 
+        const effectiveIncludeToday = includeToday !== null && includeToday !== undefined
+          ? includeToday
+          : (slot === 'evening' ? true : null);
+
         const snapshot = await this.getPendingReminderTargets({
           staffId,
           centerId,
-          includeToday,
+          includeToday: effectiveIncludeToday,
           onlyPartial
         });
         const targets = snapshot.targets || [];
@@ -844,7 +864,8 @@ function createReminderService({ supabase, whatsappService, getTodayIST, getPena
     async checkAndRunScheduledReminders(triggerSource = 'cron-minute') {
       try {
         if (this.isBatchRunning) return { checked: true, skipped: true, reason: 'Batch already running' };
-        const config = await this.getConfig(true);
+        const needsConfigRefresh = !this.configCache || (Date.now() - this.lastConfigSyncAt > 5 * 60 * 1000);
+        const config = await this.getConfig(needsConfigRefresh);
         if (!config.enabled) return { checked: true, skipped: true, reason: 'Disabled' };
 
         const { dateIST, totalMinutes } = this.getNowIST();
@@ -852,7 +873,13 @@ function createReminderService({ supabase, whatsappService, getTodayIST, getPena
         const eveningMins = parseTimeToMinutes(config.eveningTime);
         const windowMins = Number(config.catchUpWindowMinutes) || 90;
 
+        // Prune stale dates from memory cache so dayStateCache stays compact
+        for (const cachedDate of this.dayStateCache.keys()) {
+          if (cachedDate !== dateIST) this.dayStateCache.delete(cachedDate);
+        }
+
         const dayState = await this.getDayState(dateIST, false);
+        const waConnected = whatsappService.getStatus().isConnected;
 
         const slotsToEvaluate = [
           { slot: 'morning', targetMins: morningMins },
@@ -867,10 +894,10 @@ function createReminderService({ supabase, whatsappService, getTodayIST, getPena
           const existing = dayState.slots?.[item.slot];
           if (existing?.status === 'COMPLETED') continue;
 
-          // Avoid retrying disconnected state more often than every 3 minutes
-          if (existing?.status === 'SKIPPED_DISCONNECTED' && existing.lastAttemptAt) {
+          // Throttle retries only while still disconnected; fire immediately once WhatsApp connects
+          if (!waConnected && existing?.status === 'SKIPPED_DISCONNECTED' && existing.lastAttemptAt) {
             const elapsedMs = Date.now() - new Date(existing.lastAttemptAt).getTime();
-            if (elapsedMs < 3 * 60 * 1000) continue;
+            if (elapsedMs < 2 * 60 * 1000) continue;
           }
 
           console.log(`[Reminders Scheduler] Triggering "${item.slot}" slot (${triggerSource}) for ${dateIST}...`);
@@ -889,8 +916,27 @@ function createReminderService({ supabase, whatsappService, getTodayIST, getPena
       }
     }
 
+    getNextScheduledSlot(config, dayState, totalMinutes) {
+      if (!config?.enabled) return null;
+      const candidates = [
+        { slot: 'morning', label: 'Morning', time: config.morningTime, mins: parseTimeToMinutes(config.morningTime) },
+        { slot: 'evening', label: 'Evening', time: config.eveningTime, mins: parseTimeToMinutes(config.eveningTime) }
+      ].filter(c => c.mins !== null).sort((a, b) => a.mins - b.mins);
+
+      if (candidates.length === 0) return null;
+
+      for (const c of candidates) {
+        const doneToday = dayState?.slots?.[c.slot]?.status === 'COMPLETED';
+        if (!doneToday && (totalMinutes <= c.mins + (Number(config.catchUpWindowMinutes) || 90))) {
+          return { dayLabel: totalMinutes >= c.mins ? 'Due Now' : 'Today', ...c };
+        }
+      }
+
+      return { dayLabel: 'Tomorrow', ...candidates[0] };
+    }
+
     async getOverview({ staffId = null, centerId = null, includeToday = null, onlyPartial = false } = {}) {
-      const { dateIST, hour, hhmm } = this.getNowIST();
+      const { dateIST, hour, hhmm, totalMinutes } = this.getNowIST();
       const [config, dayState, snapshot] = await Promise.all([
         this.getConfig(true),
         this.getDayState(dateIST, true),
@@ -909,6 +955,7 @@ function createReminderService({ supabase, whatsappService, getTodayIST, getPena
         hourIST: hour,
         shouldIncludeToday: snapshot.shouldIncludeToday,
         config,
+        nextScheduledSlot: this.getNextScheduledSlot(config, dayState, totalMinutes),
         whatsappStatus: whatsappService.getStatus(),
         progress: this.progress,
         todaySlots: {

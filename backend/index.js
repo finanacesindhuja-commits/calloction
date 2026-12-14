@@ -3140,19 +3140,29 @@ const server = app.listen(PORT, '0.0.0.0', () => {
     }, 60 * 1000); // Every 1 minute
 
     // Twice-Daily WhatsApp Payment Reminder Scheduler (IST)
-    // Runs every minute in Asia/Kolkata so configured Morning & Evening slots fire accurately + safe catch-up
+    // Runs every minute at :00 in Asia/Kolkata + 20s precision backup ticker so slots fire on the exact minute
     cron.schedule('* * * * *', async () => {
-      await reminderService.checkAndRunScheduledReminders('cron-ist');
+      if (!whatsappService.isShuttingDown) {
+        await reminderService.checkAndRunScheduledReminders('cron-ist');
+      }
     }, {
-      scheduled: true,
-      timezone: "Asia/Kolkata"
+      timezone: "Asia/Kolkata",
+      noOverlap: true
     });
 
-    setTimeout(() => {
-      reminderService.checkAndRunScheduledReminders('startup-delay');
-    }, 30 * 1000);
+    setInterval(() => {
+      if (!whatsappService.isShuttingDown) {
+        reminderService.checkAndRunScheduledReminders('precision-20s');
+      }
+    }, 20 * 1000);
 
-    console.log('[Reminders] Twice-daily IST payment reminder scheduler active.');
+    setTimeout(() => {
+      if (!whatsappService.isShuttingDown) {
+        reminderService.checkAndRunScheduledReminders('startup-delay');
+      }
+    }, 15 * 1000);
+
+    console.log('[Reminders] Exact-minute twice-daily IST payment reminder scheduler active.');
   } else {
     console.log('[WhatsApp] Local machine detected — skipping auto-connect so Render cloud WhatsApp stays uninterrupted (set ENABLE_WHATSAPP=true to enable locally).');
   }

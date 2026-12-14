@@ -415,6 +415,11 @@ export default function Reminders() {
               <h2 className="text-base font-black text-white">Twice-Daily Automatic Schedule (IST)</h2>
               <p className="text-[11px] text-slate-400">
                 Server IST: <span className="font-mono text-slate-200">{overview?.dateIST || '--'} {overview?.currentTimeIST || '--'}</span> • Cutoff: {overview?.shouldIncludeToday ? 'Including Today Dues' : 'Overdue Arrears (< Today)'}
+                {overview?.nextScheduledSlot && (
+                  <span className="ml-2 text-emerald-400 font-bold">
+                    • Next Auto Run: {overview.nextScheduledSlot.dayLabel} {format12Hour(overview.nextScheduledSlot.time)} IST
+                  </span>
+                )}
               </p>
             </div>
           </div>
