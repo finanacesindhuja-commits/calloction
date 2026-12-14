@@ -21,7 +21,7 @@ export default function Layout({ children }) {
     try {
       const res = await fetch(`${API_URL}/api/whatsapp/status`);
       const data = await res.json();
-      setWaStatus({ isConnected: !!data.isConnected, status: data.status, loading: false, user: data.user });
+      setWaStatus({ isConnected: !!data.isConnected, status: data.status, loading: false });
     } catch {
       setWaStatus({ isConnected: false, loading: false });
     }
@@ -226,7 +226,7 @@ export default function Layout({ children }) {
           <div className="flex items-center gap-3">
             {/* Read-Only WhatsApp Status Indication */}
             <div
-              title={waStatus.isConnected ? 'WhatsApp Auto-Receipt Active' : 'WhatsApp Offline (Connect via WhatsApp Admin)'}
+              title={waStatus.isConnected ? 'WhatsApp Connected' : 'WhatsApp Disconnected'}
               className={`flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-bold border shadow-sm select-none ${
                 waStatus.loading
                   ? 'bg-slate-800/60 border-slate-700 text-slate-400'
@@ -237,7 +237,7 @@ export default function Layout({ children }) {
             >
               <FaWhatsapp className={waStatus.isConnected ? 'text-emerald-400 text-sm' : 'text-rose-400 text-sm'} />
               <span className="hidden sm:inline">
-                {waStatus.loading ? 'Checking...' : waStatus.isConnected ? 'WA Active' : 'WA Offline'}
+                {waStatus.loading ? 'Checking...' : waStatus.isConnected ? 'WA Connected' : 'WA Disconnected'}
               </span>
               <span
                 className={`w-2 h-2 rounded-full ${

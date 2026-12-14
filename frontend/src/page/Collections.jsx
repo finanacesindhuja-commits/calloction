@@ -452,13 +452,11 @@ export default function Collections() {
               ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400'
               : 'bg-rose-500/10 border-rose-500/30 text-rose-400'
           }`}
-          title={waStatus.isConnected ? 'WhatsApp Auto-Bill is active' : 'WhatsApp offline — connect from WhatsApp Admin'}
+          title={waStatus.isConnected ? 'WhatsApp Connected' : 'WhatsApp Disconnected'}
         >
           <FaWhatsapp size={16} />
           <span>
-            {waStatus.isConnected
-              ? `WhatsApp Active ${waStatus.user?.phone ? `(+${waStatus.user.phone})` : ''}`
-              : 'WhatsApp Offline'}
+            {waStatus.isConnected ? 'WhatsApp Connected' : 'WhatsApp Disconnected'}
           </span>
         </div>
       </div>
