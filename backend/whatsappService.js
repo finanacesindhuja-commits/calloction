@@ -546,6 +546,22 @@ class WhatsAppService {
 
     try {
       const jid = `${formattedPhone}@s.whatsapp.net`;
+
+      // Verify the number is actually registered on WhatsApp so non-WhatsApp numbers trigger nominee fallback
+      try {
+        const waCheckPromise = this.sock.onWhatsApp(jid);
+        const waCheckTimeout = new Promise((resolve) => setTimeout(() => resolve(null), 5000));
+        const waCheck = await Promise.race([waCheckPromise, waCheckTimeout]);
+        if (Array.isArray(waCheck)) {
+          const entry = waCheck[0];
+          if (!entry || !entry.exists) {
+            return { success: false, error: `Number ${formattedPhone} is not registered on WhatsApp` };
+          }
+        }
+      } catch (checkErr) {
+        // If onWhatsApp lookup fails transiently, continue to attempt sendMessage
+      }
+
       // Protect with a strict 10-second timeout so message sending never blocks server threads
       const sendPromise = this.sock.sendMessage(jid, { text });
       const timeoutPromise = new Promise((_, reject) =>
