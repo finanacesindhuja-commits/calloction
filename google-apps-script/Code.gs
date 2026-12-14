@@ -79,15 +79,21 @@ function getBillAmt_(r) {
 
 function handleAddPending_(records) {
   const sheet = getTargetSheet_();
+  const todayStr = Utilities.formatDate(new Date(), 'Asia/Kolkata', 'yyyy-MM-dd');
+  const currentHourIST = Number(Utilities.formatDate(new Date(), 'Asia/Kolkata', 'H'));
+  const allowToday = currentHourIST >= 18;
 
-  // Filter out paid/verified/received and any row where collected >= billAmount
+  // Filter out paid/verified/received, fully collected rows, and on-day rows before 6:00 PM IST
   const cleaned = (records || []).filter(function (r) {
     const billAmt = getBillAmt_(r);
     const collectedAmt = Number(r.collectedAmount) || 0;
     const dueAmt = billAmt - collectedAmt;
-    const st = String(r.status || '').trim();
-    if (st === 'Paid' || st === 'Received' || st === 'Verified') return false;
-    return dueAmt > 0;
+    const st = String(r.status || '').trim().toLowerCase();
+    if (st === 'paid' || st === 'received' || st === 'verified') return false;
+    if (dueAmt <= 0) return false;
+    const pDate = String(r.pendingDate || '').trim();
+    if (!allowToday && pDate && pDate >= todayStr) return false;
+    return true;
   });
 
   // Sort strictly Date-wise (Oldest -> Newest), then Center -> Member -> Week -> Schedule ID
@@ -152,8 +158,6 @@ function handleAddPending_(records) {
   } catch (e) {}
 
   if (sorted.length === 0) return 0;
-
-  const todayStr = Utilities.formatDate(new Date(), 'Asia/Kolkata', 'yyyy-MM-dd');
 
   const rows = sorted.map(function (r) {
     const billAmt = getBillAmt_(r);
