@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { FaUsers, FaSearch, FaCheckCircle, FaExclamationCircle, FaLock, FaCheck, FaTrophy, FaCoins, FaWhatsapp } from 'react-icons/fa';
+import { FaUsers, FaSearch, FaCheckCircle, FaExclamationCircle, FaLock, FaCheck, FaTrophy, FaCoins } from 'react-icons/fa';
 import API_URL, { LOAN_APP_URL } from '../apiConfig';
 import SuccessCelebrationModal from '../components/SuccessCelebrationModal';
 
@@ -444,20 +444,6 @@ export default function Collections() {
         <div>
           <h1 className="text-4xl font-black text-white mb-2 tracking-tight">Field Collections</h1>
           <p className="text-blue-400/60 font-medium uppercase tracking-widest text-xs">Tally & Batch Processing</p>
-        </div>
-
-        <div
-          className={`inline-flex items-center gap-2.5 px-4 py-2.5 rounded-2xl border text-xs font-bold select-none self-start md:self-auto ${
-            waStatus.isConnected
-              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400'
-              : 'bg-rose-500/10 border-rose-500/30 text-rose-400'
-          }`}
-          title={waStatus.isConnected ? 'WhatsApp Connected' : 'WhatsApp Disconnected'}
-        >
-          <FaWhatsapp size={16} />
-          <span>
-            {waStatus.isConnected ? 'WhatsApp Connected' : 'WhatsApp Disconnected'}
-          </span>
         </div>
       </div>
 
