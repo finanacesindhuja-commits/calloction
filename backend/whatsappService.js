@@ -19,13 +19,17 @@ class WhatsAppService {
     this.connectedUser = null;
     this.isInitializing = false;
     this.isResetting = false;
+    this.isShuttingDown = false;
     this.keepAliveTimer = null;
+    this.periodicBackupTimer = null;
     this.reconnectTimer = null;
     this.supabase = null;
     this.supabaseBucket = 'whatsapp-auth';
     this.syncTimer = null;
     this.isSyncing = false;
+    this.pendingResync = false;
     this.cloudRestored = false;
+    this.lastCloudSyncAt = null;
     this.consecutiveFailures = 0;
     this.lastError = null;
     this.waVersion = null;
@@ -125,27 +129,42 @@ class WhatsAppService {
 
       console.log('[WhatsApp] Checking Supabase cloud storage for saved session...');
 
-      // 1. First priority: Check and download single compressed session bundle (1 request!)
-      try {
-        const { data, error } = await this.supabase.storage
-          .from(this.supabaseBucket)
-          .download(SESSION_BUNDLE_FILE);
+      // 1. First priority: Check and download single compressed session bundle (with transient retry protection)
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          const { data, error } = await this.supabase.storage
+            .from(this.supabaseBucket)
+            .download(SESSION_BUNDLE_FILE);
 
-        if (data && !error) {
-          const buffer = Buffer.from(await data.arrayBuffer());
-          const decompressed = zlib.gunzipSync(buffer).toString('utf8');
-          const bundle = JSON.parse(decompressed);
-          let restoredCount = 0;
-          for (const [file, content] of Object.entries(bundle)) {
-            fs.writeFileSync(path.join(AUTH_FOLDER, file), content, 'utf8');
-            restoredCount++;
+          if (data && !error) {
+            const buffer = Buffer.from(await data.arrayBuffer());
+            const decompressed = zlib.gunzipSync(buffer).toString('utf8');
+            const bundle = JSON.parse(decompressed);
+            let restoredCount = 0;
+            for (const [file, content] of Object.entries(bundle)) {
+              fs.writeFileSync(path.join(AUTH_FOLDER, file), content, 'utf8');
+              restoredCount++;
+            }
+            this.cloudRestored = fs.existsSync(path.join(AUTH_FOLDER, 'creds.json'));
+            this.lastCloudSyncAt = new Date().toISOString();
+            console.log(`[WhatsApp] Restored session bundle (${restoredCount} files, ${Math.round(buffer.length / 1024)} KB) from Supabase cloud. Has creds: ${this.cloudRestored}`);
+            return this.cloudRestored;
           }
-          this.cloudRestored = fs.existsSync(path.join(AUTH_FOLDER, 'creds.json'));
-          console.log(`[WhatsApp] Restored session bundle (${restoredCount} files, ${Math.round(buffer.length / 1024)} KB) from Supabase cloud. Has creds: ${this.cloudRestored}`);
-          return this.cloudRestored;
+
+          const errText = String(error?.message || '').toLowerCase();
+          if (error?.statusCode === '404' || errText.includes('not found') || errText.includes('object not found')) {
+            break;
+          }
+          if (attempt < 3) {
+            console.warn(`[WhatsApp] Session bundle download attempt ${attempt} failed (${error?.message || 'unknown'}), retrying in 2s...`);
+            await new Promise(resolve => setTimeout(resolve, 2000));
+          }
+        } catch (bundleErr) {
+          if (attempt < 3) {
+            console.warn(`[WhatsApp] Session bundle download attempt ${attempt} error (${bundleErr.message}), retrying in 2s...`);
+            await new Promise(resolve => setTimeout(resolve, 2000));
+          }
         }
-      } catch (bundleErr) {
-        // Bundle not found or error, continue to check fallbacks
       }
 
       // 2. If local session already exists, save it to the cloud bundle right now
@@ -226,7 +245,10 @@ class WhatsAppService {
     } catch (_) {
       return;
     }
-    if (this.isSyncing) return;
+    if (this.isSyncing) {
+      this.pendingResync = true;
+      return false;
+    }
     this.isSyncing = true;
 
     try {
@@ -238,7 +260,7 @@ class WhatsAppService {
         }
       }
       const count = Object.keys(bundle).length;
-      if (count === 0) return;
+      if (count === 0) return false;
 
       const compressed = zlib.gzipSync(Buffer.from(JSON.stringify(bundle)));
       const { error } = await this.supabase.storage
@@ -250,14 +272,22 @@ class WhatsAppService {
 
       if (error) {
         console.error('[WhatsApp] Failed to upload session bundle:', error.message);
+        return false;
       } else {
         this.cloudRestored = true;
+        this.lastCloudSyncAt = new Date().toISOString();
         console.log(`[WhatsApp] Backed up session bundle (${count} files, ${Math.round(compressed.length / 1024)} KB) to Supabase cloud.`);
+        return true;
       }
     } catch (err) {
       console.error('[WhatsApp] Error saving session bundle to Supabase:', err.message);
+      return false;
     } finally {
       this.isSyncing = false;
+      if (this.pendingResync && !this.isShuttingDown) {
+        this.pendingResync = false;
+        this.triggerSessionSync(500);
+      }
     }
   }
 
@@ -290,7 +320,7 @@ class WhatsAppService {
     this.stopKeepAlive();
     // Lightweight socket check every 3 minutes (Baileys handles 25s WebSocket keepAlive pings natively)
     this.keepAliveTimer = setInterval(async () => {
-      if (this.connectionStatus === 'CONNECTED' && this.sock) {
+      if (this.connectionStatus === 'CONNECTED' && this.sock && !this.isShuttingDown) {
         try {
           await this.sock.sendPresenceUpdate('available');
         } catch (e) {
@@ -298,12 +328,25 @@ class WhatsAppService {
         }
       }
     }, 180000);
+
+    // Periodic safety backup to Supabase Storage every 10 minutes while connected
+    this.periodicBackupTimer = setInterval(() => {
+      if (this.connectionStatus === 'CONNECTED' && !this.isSyncing && !this.isShuttingDown) {
+        this.saveSessionToSupabase().catch(err => {
+          console.error('[WhatsApp] Periodic cloud backup error:', err.message);
+        });
+      }
+    }, 10 * 60 * 1000);
   }
 
   stopKeepAlive() {
     if (this.keepAliveTimer) {
       clearInterval(this.keepAliveTimer);
       this.keepAliveTimer = null;
+    }
+    if (this.periodicBackupTimer) {
+      clearInterval(this.periodicBackupTimer);
+      this.periodicBackupTimer = null;
     }
   }
 
@@ -318,6 +361,7 @@ class WhatsAppService {
   }
 
   scheduleReconnect(delayMs = 2000) {
+    if (this.isShuttingDown) return;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -325,8 +369,33 @@ class WhatsAppService {
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.isInitializing = false;
-      this.init();
+      if (!this.isShuttingDown) {
+        this.init();
+      }
     }, delayMs);
+  }
+
+  async gracefulShutdown() {
+    if (this.isShuttingDown) return;
+    this.isShuttingDown = true;
+    console.log('[WhatsApp] Graceful shutdown initiated — flushing Supabase session backup and closing socket cleanly...');
+    this.stopKeepAlive();
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.syncTimer) {
+      clearTimeout(this.syncTimer);
+      this.syncTimer = null;
+    }
+    this.cleanupSocket();
+    try {
+      this.pendingResync = false;
+      this.isSyncing = false;
+      await this.saveSessionToSupabase();
+    } catch (e) {
+      console.error('[WhatsApp] Shutdown session flush error:', e.message);
+    }
   }
 
   async resolveWhatsAppVersion() {
@@ -349,7 +418,7 @@ class WhatsAppService {
   }
 
   async init() {
-    if (this.isInitializing || this.isResetting) return;
+    if (this.isInitializing || this.isResetting || this.isShuttingDown) return;
     this.isInitializing = true;
 
     if (this.reconnectTimer) {
@@ -458,6 +527,10 @@ class WhatsAppService {
 
         if (connection === 'close') {
           this.stopKeepAlive();
+          if (this.isShuttingDown) {
+            this.connectionStatus = 'DISCONNECTED';
+            return;
+          }
           const statusCode = lastDisconnect?.error?.output?.statusCode;
           const errMsg = lastDisconnect?.error?.message || '';
           const isRegistered = Boolean(state.creds?.registered || state.creds?.me?.id);
@@ -960,6 +1033,7 @@ class WhatsAppService {
       user: this.connectedUser,
       cloudSynced: this.cloudRestored || this.connectionStatus === 'CONNECTED',
       cloudBucket: this.supabaseBucket,
+      lastCloudSyncAt: this.lastCloudSyncAt,
       waVersion: this.waVersion,
       lastError: this.lastError,
       isInitializing: this.isInitializing || this.isResetting

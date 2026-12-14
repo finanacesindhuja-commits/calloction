@@ -182,6 +182,18 @@ app.get('/api/whatsapp/activity', (req, res) => {
   res.json(whatsappService.getActivity());
 });
 
+app.post('/api/whatsapp/backup', async (req, res) => {
+  try {
+    const saved = await whatsappService.saveSessionToSupabase();
+    res.json({
+      success: Boolean(saved),
+      ...whatsappService.getStatus()
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.post('/api/whatsapp/logout', async (req, res) => {
   try {
     await whatsappService.resetAuth();
@@ -3068,7 +3080,7 @@ cron.schedule('0 18 * * *', async () => {
   timezone: "Asia/Kolkata"
 });
 
-app.listen(PORT, '0.0.0.0', () => {
+const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`Collection Control Backend running on port ${PORT}`);
 
   // LAYER 1: Startup initialization (heal deferred to prevent database lockup)
@@ -3116,7 +3128,7 @@ app.listen(PORT, '0.0.0.0', () => {
     // WhatsApp Watchdog: Check every 1 minute — auto-reinitialize only if truly idle/disconnected
     setInterval(() => {
       const status = whatsappService.getStatus();
-      if (status.status === 'DISCONNECTED' && !whatsappService.isInitializing && !whatsappService.isResetting && !whatsappService.reconnectTimer) {
+      if (!whatsappService.isShuttingDown && status.status === 'DISCONNECTED' && !whatsappService.isInitializing && !whatsappService.isResetting && !whatsappService.reconnectTimer) {
         console.log('[WhatsApp Watchdog] Disconnected detected — attempting auto-reconnect...');
         whatsappService.init().catch(err => {
           console.error('[WhatsApp Watchdog] Reconnect failed:', err.message);
@@ -3168,3 +3180,23 @@ app.listen(PORT, '0.0.0.0', () => {
     }, 8 * 60 * 1000);
   }
 });
+
+// Graceful shutdown for Render rolling deploys — cleanly closes WhatsApp socket & flushes Supabase session
+let isProcessShuttingDown = false;
+const handleShutdown = async (signal) => {
+  if (isProcessShuttingDown) return;
+  isProcessShuttingDown = true;
+  console.log(`[Server] Received ${signal}. Shutting down gracefully...`);
+  const forceExitTimer = setTimeout(() => process.exit(0), 6000);
+  forceExitTimer.unref();
+  try {
+    await whatsappService.gracefulShutdown();
+  } catch (_) {}
+  server.close(() => {
+    clearTimeout(forceExitTimer);
+    process.exit(0);
+  });
+};
+
+process.on('SIGTERM', () => handleShutdown('SIGTERM'));
+process.on('SIGINT', () => handleShutdown('SIGINT'));

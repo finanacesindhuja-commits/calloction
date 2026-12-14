@@ -17,6 +17,7 @@ export default function Connect() {
 
   const [isResetting, setIsResetting] = useState(false);
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
+  const [backingUp, setBackingUp] = useState(false);
   const [qrAgeSec, setQrAgeSec] = useState(0);
 
   // Test / quick message form
@@ -69,6 +70,29 @@ export default function Connect() {
     } catch (err) {
       setActionBanner({ type: 'error', text: 'Network error while requesting fresh QR: ' + err.message });
       setIsResetting(false);
+    }
+  };
+
+  const handleCloudBackup = async () => {
+    if (backingUp) return;
+    setBackingUp(true);
+    setActionBanner(null);
+    try {
+      const res = await fetch(`${API_URL}/api/whatsapp/backup`, { method: 'POST' });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        setActionBanner({
+          type: 'success',
+          text: `WhatsApp session backed up to Supabase Storage (${data.cloudBucket || 'whatsapp-auth'}). Render restarts/redeploys stay connected.`
+        });
+        fetchWaStatus();
+      } else {
+        setActionBanner({ type: 'error', text: data.error || 'Could not backup session right now.' });
+      }
+    } catch (err) {
+      setActionBanner({ type: 'error', text: 'Network error backing up session: ' + err.message });
+    } finally {
+      setBackingUp(false);
     }
   };
 
@@ -276,13 +300,28 @@ export default function Connect() {
                 </div>
                 <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
                   <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 text-[11px] font-bold">
-                    <FaCloud /> Supabase Session: {waStatus.cloudSynced ? 'Auto-Saved' : 'Syncing'} ({waStatus.cloudBucket || 'whatsapp-auth'})
+                    <FaCloud /> Supabase Storage: {waStatus.cloudSynced ? 'Auto-Saved' : 'Syncing'} ({waStatus.cloudBucket || 'whatsapp-auth'})
                   </span>
+                  {waStatus.lastCloudSyncAt && (
+                    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-sky-500/10 border border-sky-500/20 text-sky-300 text-[11px] font-mono">
+                      Synced: {new Date(waStatus.lastCloudSyncAt).toLocaleTimeString()}
+                    </span>
+                  )}
                   {waStatus.waVersion && (
                     <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/5 border border-white/10 text-slate-300 text-[11px] font-mono">
                       WA Web v{waStatus.waVersion}
                     </span>
                   )}
+                </div>
+                <div className="pt-2">
+                  <button
+                    onClick={handleCloudBackup}
+                    disabled={backingUp}
+                    className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/30 text-sky-300 text-[11px] font-bold transition-all disabled:opacity-50"
+                  >
+                    <FaCloud className={backingUp ? 'animate-pulse' : ''} />
+                    {backingUp ? 'Backing up to Supabase...' : 'Sync Cloud Backup Now'}
+                  </button>
                 </div>
               </div>
 
