@@ -199,6 +199,11 @@ export default function Logs() {
                       <span className="px-2 py-0.5 rounded-lg bg-indigo-500/15 border border-indigo-500/25 text-indigo-300 text-[10px] font-black uppercase">
                         {entry.category}
                       </span>
+                      {entry.withLogo && (
+                        <span className="px-2 py-0.5 rounded-lg bg-sky-500/15 border border-sky-500/25 text-sky-300 text-[10px] font-bold uppercase">
+                          With Logo
+                        </span>
+                      )}
                       {entry.memberName && (
                         <span className="text-sm font-black text-white">{entry.memberName}</span>
                       )}

@@ -8,6 +8,7 @@ import {
 } from 'react-icons/fa';
 import API_URL from '../apiConfig';
 import { useWhatsApp } from '../context/WhatsAppContext';
+import sindhujaLogo from '../assets/sindhuja-logo.jpg';
 
 const DEFAULT_TEST_MESSAGE = '🎉 Greetings! Sindhuja Finance WhatsApp receipt & reminder automation is active and connected.';
 
@@ -464,6 +465,17 @@ export default function Connect() {
             </div>
 
             <form onSubmit={handleSendTest} className="space-y-4">
+              <div className="flex items-center gap-3 bg-slate-900/70 border border-white/5 rounded-2xl p-3">
+                <img
+                  src={sindhujaLogo}
+                  alt="Sindhuja Finance Logo"
+                  className="w-16 h-9 rounded-lg object-cover border border-white/10 shrink-0"
+                />
+                <div className="min-w-0">
+                  <p className="text-[11px] font-black text-emerald-400 uppercase tracking-wider">Branded Logo Active</p>
+                  <p className="text-[11px] text-slate-400 truncate">Attached automatically to all outgoing WhatsApp messages</p>
+                </div>
+              </div>
               <div>
                 <label className="block text-[10px] font-black uppercase tracking-wider text-slate-400 mb-1.5">
                   Recipient Mobile Number

@@ -9,6 +9,7 @@ const zlib = require('zlib');
 const AUTH_FOLDER = path.join(__dirname, 'auth_info_baileys');
 const SESSION_BUNDLE_FILE = 'session_bundle.json.gz';
 const LOGO_PATH = path.join(__dirname, 'assets', 'sindhuja-logo.jpg');
+const LOGO_THUMB_PATH = path.join(__dirname, 'assets', 'sindhuja-logo-thumb.jpg');
 
 class WhatsAppService {
   constructor() {
@@ -34,6 +35,7 @@ class WhatsAppService {
     this.lastError = null;
     this.waVersion = null;
     this.logoBuffer = null;
+    this.logoThumbBase64 = null;
     this.recentActivity = [];
     this.activityStats = {
       sentTotal: 0,
@@ -52,7 +54,7 @@ class WhatsAppService {
     return 'WhatsApp Message';
   }
 
-  recordActivity({ phone, text, category, memberName, success, error, messageId }) {
+  recordActivity({ phone, text, category, memberName, withLogo, success, error, messageId }) {
     if (success) this.activityStats.sentTotal += 1;
     else this.activityStats.failedTotal += 1;
 
@@ -70,6 +72,7 @@ class WhatsAppService {
       phone: phone || '',
       category: category || this.inferMessageCategory(text),
       memberName: memberName || null,
+      withLogo: Boolean(withLogo),
       preview,
       success: Boolean(success),
       error: error || null,
@@ -91,6 +94,34 @@ class WhatsAppService {
       console.error('[WhatsApp] Failed to load receipt logo:', e.message);
     }
     return this.logoBuffer;
+  }
+
+  getLogoPayload(caption) {
+    const buffer = this.getLogoBuffer();
+    if (!buffer) return null;
+    if (this.logoThumbBase64 === null) {
+      try {
+        if (fs.existsSync(LOGO_THUMB_PATH)) {
+          this.logoThumbBase64 = fs.readFileSync(LOGO_THUMB_PATH).toString('base64');
+        } else {
+          this.logoThumbBase64 = '';
+        }
+      } catch (_) {
+        this.logoThumbBase64 = '';
+      }
+    }
+
+    const payload = {
+      image: buffer,
+      caption,
+      mimetype: 'image/jpeg',
+      width: 1024,
+      height: 571
+    };
+    if (this.logoThumbBase64) {
+      payload.jpegThumbnail = this.logoThumbBase64;
+    }
+    return payload;
   }
 
   initSupabase() {
@@ -673,6 +704,7 @@ class WhatsAppService {
       text,
       category: options.category,
       memberName: options.memberName,
+      withLogo: result.withLogo,
       success: result.success,
       error: result.error,
       messageId: result.messageId
@@ -714,34 +746,37 @@ class WhatsAppService {
         return Promise.race([p, t]);
       };
 
-      const logoBuf = options.withLogo === false ? null : this.getLogoBuffer();
-      if (logoBuf) {
-        try {
-          if (String(text || '').length <= 1024) {
-            // Send logo image right above the receipt text as one unified branded WhatsApp message
-            const result = await sendWithTimeout({
-              image: logoBuf,
-              caption: text,
-              mimetype: 'image/jpeg'
-            }, 15000);
-            return { success: true, messageId: result?.key?.id };
-          } else {
-            // For very long multi-week receipts, send logo header first then full receipt text
-            await sendWithTimeout({
-              image: logoBuf,
-              caption: '✨ *SINDHUJA FINANCE*',
-              mimetype: 'image/jpeg'
-            }, 15000);
-            const result = await sendWithTimeout({ text }, 10000);
-            return { success: true, messageId: result?.key?.id };
+      const logoEnabled = options.withLogo !== false;
+      const sendBrandedMessage = async () => {
+        if (String(text || '').length <= 1024) {
+          const payload = this.getLogoPayload(text);
+          if (!payload) return null;
+          const result = await sendWithTimeout(payload, 25000);
+          return { success: true, withLogo: true, messageId: result?.key?.id };
+        }
+        const headerPayload = this.getLogoPayload('✨ *SINDHUJA FINANCE*');
+        if (!headerPayload) return null;
+        await sendWithTimeout(headerPayload, 25000);
+        const result = await sendWithTimeout({ text }, 15000);
+        return { success: true, withLogo: true, messageId: result?.key?.id };
+      };
+
+      if (logoEnabled && this.getLogoBuffer()) {
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          try {
+            const sent = await sendBrandedMessage();
+            if (sent) return sent;
+          } catch (imgErr) {
+            console.warn(`[WhatsApp] Logo send attempt ${attempt} failed for ${formattedPhone}:`, imgErr.message);
+            if (attempt < 2) {
+              await new Promise(resolve => setTimeout(resolve, 1200));
+            }
           }
-        } catch (imgErr) {
-          console.warn(`[WhatsApp] Logo send fallback to text for ${formattedPhone}:`, imgErr.message);
         }
       }
 
-      const result = await sendWithTimeout({ text }, 10000);
-      return { success: true, messageId: result?.key?.id };
+      const result = await sendWithTimeout({ text }, 15000);
+      return { success: true, withLogo: false, messageId: result?.key?.id };
     } catch (err) {
       console.error(`[WhatsApp] Error sending to ${formattedPhone}:`, err.message);
       return { success: false, error: err.message };

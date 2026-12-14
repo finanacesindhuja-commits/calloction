@@ -7,6 +7,7 @@ import {
   FaQrcode
 } from 'react-icons/fa';
 import API_URL from '../apiConfig';
+import sindhujaLogo from '../assets/sindhuja-logo.jpg';
 
 function format12Hour(hhmm) {
   if (!hhmm || !hhmm.includes(':')) return hhmm || '';
@@ -711,8 +712,15 @@ export default function Reminders() {
                 <FaTimes />
               </button>
             </div>
-            <div className="bg-[#0b141a] border border-emerald-500/20 rounded-2xl p-4 text-xs text-slate-100 whitespace-pre-wrap font-sans leading-relaxed max-h-[60vh] overflow-y-auto">
-              {previewMember.messagePreview}
+            <div className="bg-[#0b141a] border border-emerald-500/20 rounded-2xl p-3.5 space-y-3 max-h-[62vh] overflow-y-auto">
+              <img
+                src={sindhujaLogo}
+                alt="Sindhuja Finance Logo"
+                className="w-full max-h-44 object-cover rounded-xl border border-white/10"
+              />
+              <div className="text-xs text-slate-100 whitespace-pre-wrap font-sans leading-relaxed px-1">
+                {previewMember.messagePreview}
+              </div>
             </div>
             <div className="flex gap-2.5 pt-1">
               <button

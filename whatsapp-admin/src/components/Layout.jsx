@@ -5,6 +5,7 @@ import {
   FaQrcode, FaCloud, FaServer, FaCheckCircle
 } from 'react-icons/fa';
 import { useWhatsApp } from '../context/WhatsAppContext';
+import sindhujaLogo from '../assets/sindhuja-logo.jpg';
 
 export default function Layout({ children }) {
   const navigate = useNavigate();
@@ -39,8 +40,8 @@ export default function Layout({ children }) {
         <div className="p-6 border-b border-white/5">
           <div className="flex items-center justify-between mb-6">
             <div className="flex items-center gap-3">
-              <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-emerald-500 to-teal-600 flex items-center justify-center shadow-lg shadow-emerald-500/20">
-                <FaWhatsapp className="text-white text-2xl" />
+              <div className="w-12 h-11 rounded-2xl overflow-hidden border border-emerald-500/30 shadow-lg shadow-emerald-500/15 shrink-0 bg-[#0b1f3a]">
+                <img src={sindhujaLogo} alt="Sindhuja Finance" className="w-full h-full object-cover" />
               </div>
               <div>
                 <h2 className="font-black text-white uppercase tracking-tight leading-none">
