@@ -973,19 +973,19 @@ class WhatsAppService {
         ? `💵 *Balance Pending EMI (மீதி நிலுவை):* ₹${emiVal.toLocaleString('en-IN')}`
         : `💵 *Pending EMI (நிலுவை தவணை):* ₹${emiVal.toLocaleString('en-IN')}`,
       penaltyVal > 0
-        ? `⚠️ *Late Penalty (அபராதம் ₹20/day):* ₹${penaltyVal.toLocaleString('en-IN')}`
-        : `⚠️ *Late Penalty (அபராதம்):* ₹0`,
+        ? `⚠️ *Late Penalty (தாமத அபராதம் ₹20/day):* ₹${penaltyVal.toLocaleString('en-IN')}`
+        : `⚠️ *Late Penalty (தாமத அபராதம்):* ₹0`,
       `💰 *Total Payable (மொத்த தொகை):* ₹${totalVal.toLocaleString('en-IN')}`,
       `━━━━━━━━━━━━━━━━━━━━`,
       roName ? `👨‍💼 *RO Name:* ${roName}` : null,
       roDisplayPhone ? `📞 *RO Number:* ${roDisplayPhone}` : null,
       `━━━━━━━━━━━━━━━━━━━━`,
       partialPaidVal > 0
-        ? `🙏 பகுதி தொகை செலுத்தியதற்கு நன்றி. மீதி நிலுவைத் தொகையை விரைவில் செலுத்தவும்.`
-        : `🙏 தயவுசெய்து நிலுவைத் தொகையை உடனடியாக செலுத்தவும். விவரங்களுக்கு உங்கள் RO-ஐ தொடர்பு கொள்ளவும்.`,
+        ? `📌 பகுதித் தொகை வரவு வைக்கப்பட்டுள்ளது. மீதி நிலுவைத் தொகையை செலுத்தி கணக்கை புதுப்பிக்கவும். விவரங்களுக்கு உங்கள் RO-ஐ தொடர்பு கொள்ளவும்.`
+        : `📌 தங்கள் கணக்கில் நிலுவைத் தொகை உள்ளது. தவணைத் தொகையை செலுத்தி கூடுதல் தாமத அபராதத்தைத் தவிர்க்கவும். விவரங்களுக்கு உங்கள் RO-ஐ தொடர்பு கொள்ளவும்.`,
       partialPaidVal > 0
-        ? `Thank you for your partial payment. Please clear the remaining balance at the earliest.`
-        : `Please pay your pending due at the earliest and contact your RO.`
+        ? `Your partial payment has been credited. Settle the remaining balance to keep your account updated and avoid additional daily late charges.`
+        : `This is an official reminder for your pending installment. Settle the due amount to avoid additional daily late charges, and contact your RO for details.`
     ].filter(Boolean);
 
     return lines.join('\n');
