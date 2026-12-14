@@ -144,7 +144,7 @@ export default function Foreclosure() {
         setNotification({
           type: 'success',
           title: 'Loan Foreclosed & Closed!',
-          message: `Loan for ${closedLoan.member_name} has been closed completely. WhatsApp NOC sent! Would you like to apply for their next loan now?`,
+          message: `Loan for ${closedLoan.member_name} has been closed completely. Would you like to apply for their next loan now?`,
           actionBtn: 'Apply New Loan',
           action: () => {
             const loanAppUrl = `${LOAN_APP_URL}/centers?auto_center_id=${closedLoan.center_id}&auto_member_id=${closedLoan.member_id}`;

@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { FaUsers, FaSearch, FaCheckCircle, FaExclamationCircle, FaLock, FaCheck, FaTrophy, FaWhatsapp, FaCoins } from 'react-icons/fa';
+import { FaUsers, FaSearch, FaCheckCircle, FaExclamationCircle, FaLock, FaCheck, FaTrophy, FaCoins, FaWhatsapp } from 'react-icons/fa';
 import API_URL, { LOAN_APP_URL } from '../apiConfig';
 import SuccessCelebrationModal from '../components/SuccessCelebrationModal';
 
@@ -11,8 +11,6 @@ export default function Collections() {
   const [schedules, setSchedules] = useState([]);
   const [loading, setLoading] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
-  
-  // WhatsApp connection status state
   const [waStatus, setWaStatus] = useState({ isConnected: false, status: 'DISCONNECTED' });
 
   // Separate EMI and Saving inputs keyed by member.id so Saving Amount is tracked distinctly
@@ -32,7 +30,7 @@ export default function Collections() {
   useEffect(() => {
     fetchCenters();
     checkWhatsAppStatus();
-    const interval = setInterval(checkWhatsAppStatus, 15000);
+    const interval = setInterval(checkWhatsAppStatus, 20000);
     return () => clearInterval(interval);
   }, []);
 
@@ -400,7 +398,10 @@ export default function Collections() {
         setNotification({
           type: 'success',
           title: 'Collections Tallied & Submitted!',
-          message: 'Collections tallied and submitted! WhatsApp bills are being sent automatically to all paid members.',
+          message: waStatus.isConnected
+            ? 'Collections tallied and submitted! WhatsApp bills are being sent automatically to all paid members.'
+            : 'Collections tallied and submitted successfully!',
+          waConnected: waStatus.isConnected,
           totalAmount: totalDraftCollection,
           emiAmount: totalDraftEmi,
           savingAmount: totalDraftSaving,
@@ -445,25 +446,20 @@ export default function Collections() {
           <p className="text-blue-400/60 font-medium uppercase tracking-widest text-xs">Tally & Batch Processing</p>
         </div>
 
-        <div className="flex items-center gap-3">
-          <a
-            href={`${API_URL}/whatsapp`}
-            target="_blank"
-            rel="noopener noreferrer"
-            className={`flex items-center gap-2.5 px-4 py-2.5 rounded-2xl border text-xs font-bold transition-all shadow-md active:scale-95 ${
-              waStatus.isConnected 
-                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400 hover:bg-emerald-500/20' 
-                : 'bg-yellow-500/10 border-yellow-500/30 text-yellow-400 hover:bg-yellow-500/20'
-            }`}
-            title={waStatus.isConnected ? 'WhatsApp Auto-Bill is active' : 'Click to scan WhatsApp QR code'}
-          >
-            <FaWhatsapp size={16} />
-            <span>
-              {waStatus.isConnected 
-                ? `WhatsApp Active ${waStatus.user?.phone ? `(+${waStatus.user.phone})` : ''}` 
-                : 'Link WhatsApp for Auto-Bill'}
-            </span>
-          </a>
+        <div
+          className={`inline-flex items-center gap-2.5 px-4 py-2.5 rounded-2xl border text-xs font-bold select-none self-start md:self-auto ${
+            waStatus.isConnected
+              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400'
+              : 'bg-rose-500/10 border-rose-500/30 text-rose-400'
+          }`}
+          title={waStatus.isConnected ? 'WhatsApp Auto-Bill is active' : 'WhatsApp offline — connect from WhatsApp Admin'}
+        >
+          <FaWhatsapp size={16} />
+          <span>
+            {waStatus.isConnected
+              ? `WhatsApp Active ${waStatus.user?.phone ? `(+${waStatus.user.phone})` : ''}`
+              : 'WhatsApp Offline'}
+          </span>
         </div>
       </div>
 

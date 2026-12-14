@@ -317,8 +317,8 @@ export default function SuccessCelebrationModal({ notification, onClose }) {
           </div>
         )}
 
-        {/* WhatsApp Auto-Bill Dispatch Notice Banner */}
-        {isSuccess && (
+        {/* WhatsApp Auto-Bill Dispatch Notice Banner (when connected) */}
+        {isSuccess && notification.waConnected && (
           <div className="mt-4 bg-emerald-500/10 border border-emerald-500/25 rounded-2xl p-3.5 flex items-center gap-3 relative z-10">
             <div className="w-9 h-9 rounded-xl bg-emerald-500/20 text-emerald-400 flex items-center justify-center shrink-0 border border-emerald-500/30">
               <FaWhatsapp size={18} />

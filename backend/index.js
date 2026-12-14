@@ -9,6 +9,7 @@ const NodeCache = require('node-cache');
 const cron = require('node-cron');
 const axios = require('axios');
 const whatsappService = require('./whatsappService');
+const { createReminderService } = require('./reminderService');
 require('dotenv').config({ path: path.join(__dirname, '.env') });
 
 const cache = new NodeCache({ stdTTL: 15 });
@@ -52,11 +53,14 @@ const androidOrigins = [
 ];
 
 const envOrigin = process.env.ALLOWED_ORIGIN || '';
+const envOrigins = envOrigin && envOrigin !== '*'
+  ? envOrigin.split(',').map(o => o.trim()).filter(Boolean)
+  : [];
 
 // Build allowed origins list
 const allowedOrigins = [
   ...androidOrigins,
-  ...(envOrigin && envOrigin !== '*' ? [envOrigin] : []),
+  ...envOrigins,
 ];
 
 app.use(cors({
@@ -80,6 +84,30 @@ app.use(express.json({ limit: '50mb' }));
 const supabaseUrl = process.env.SUPABASE_URL?.trim();
 const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
 const supabase = createClient(supabaseUrl, supabaseKey);
+
+// Helper for Indian Standard Time (IST) Date YYYY-MM-DD
+const getTodayIST = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+
+// Utility to calculate dynamic 20 Rs daily late penalty
+const getPenalty = (scheduledDate, scheduleStatus) => {
+  const cleanStatus = scheduleStatus ? String(scheduleStatus).trim() : '';
+  if (cleanStatus === 'Paid' || cleanStatus === 'Verified' || cleanStatus === 'Received') return 0;
+  const todayStr = getTodayIST();
+  const todayObj = new Date(todayStr);
+  const schedObj = new Date(String(scheduledDate || '').split('T')[0].split(' ')[0]);
+
+  const diffTime = todayObj - schedObj;
+  const diffDays = Math.floor(diffTime / (1000 * 60 * 60 * 24));
+
+  return diffDays > 0 ? diffDays * 20 : 0;
+};
+
+const reminderService = createReminderService({
+  supabase,
+  whatsappService,
+  getTodayIST,
+  getPenalty
+});
 
 // Google Sheets Sync Helper
 async function syncToGoogleSheets(action, payload) {
@@ -138,6 +166,7 @@ app.get('/api/health', (req, res) => {
     status: 'OK',
     uptime: Math.floor(process.uptime()),
     timestamp: new Date().toISOString(),
+    whatsappStatus: whatsappService.getStatus().status,
     message: 'Collection Control Backend is online and awake!'
   });
 });
@@ -147,6 +176,10 @@ app.get('/api/health', (req, res) => {
 // ============================================================
 app.get('/api/whatsapp/status', (req, res) => {
   res.json(whatsappService.getStatus());
+});
+
+app.get('/api/whatsapp/activity', (req, res) => {
+  res.json(whatsappService.getActivity());
 });
 
 app.post('/api/whatsapp/logout', async (req, res) => {
@@ -171,7 +204,108 @@ app.post('/api/whatsapp/test', async (req, res) => {
   try {
     const { phone, message } = req.body;
     if (!phone) return res.status(400).json({ error: 'Phone number is required' });
-    const result = await whatsappService.sendMessage(phone, message || 'Sindhuja Fin WhatsApp Test Message');
+    const result = await whatsappService.sendMessage(
+      phone,
+      message || 'Sindhuja Fin WhatsApp Test Message',
+      { category: 'Test Message' }
+    );
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ============================================================
+// PENDING PAYMENT REMINDER ENDPOINTS (Twice Daily + Manual)
+// ============================================================
+app.get('/api/reminders/overview', async (req, res) => {
+  try {
+    const { staffId, centerId, includeToday } = req.query;
+    const includeFlag = includeToday !== undefined ? includeToday === 'true' : null;
+    const overview = await reminderService.getOverview({
+      staffId: staffId || null,
+      centerId: centerId || null,
+      includeToday: includeFlag
+    });
+    res.json(overview);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/reminders/status', (req, res) => {
+  res.json({
+    ...reminderService.progress,
+    whatsappStatus: whatsappService.getStatus()
+  });
+});
+
+app.get('/api/reminders/history', async (req, res) => {
+  try {
+    const days = Number(req.query.days) || 7;
+    const history = await reminderService.getHistory(days);
+    res.json({ history });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/reminders/config', async (req, res) => {
+  try {
+    const { enabled, morningTime, eveningTime, catchUpWindowMinutes } = req.body || {};
+    const config = await reminderService.updateConfig({
+      enabled,
+      morningTime,
+      eveningTime,
+      catchUpWindowMinutes
+    });
+    res.json({ success: true, config });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/reminders/run', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const slot = body.slot || req.query.slot || 'manual';
+    const source = body.source || req.query.source || 'manual-api';
+    const force = body.force === true || req.query.force === 'true';
+    const staffId = body.staffId || req.query.staffId || null;
+    const centerId = body.centerId || req.query.centerId || null;
+    const includeToday = body.includeToday !== undefined
+      ? Boolean(body.includeToday)
+      : (req.query.includeToday !== undefined ? req.query.includeToday === 'true' : null);
+    const asyncRun = body.async === true || req.query.async === 'true';
+
+    const result = await reminderService.runReminderBatch({
+      slot,
+      source,
+      force,
+      staffId,
+      centerId,
+      includeToday,
+      asyncRun
+    });
+
+    const statusCode = result.async && result.started ? 202 : 200;
+    res.status(statusCode).json(result);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/reminders/send/:loanId', async (req, res) => {
+  try {
+    const { loanId } = req.params;
+    const { source, includeToday } = req.body || {};
+    const result = await reminderService.sendSingleMemberReminder(loanId, {
+      source: source || 'manual-single',
+      includeToday: includeToday !== undefined ? Boolean(includeToday) : true
+    });
+    if (!result.success) {
+      return res.status(400).json(result);
+    }
     res.json(result);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -245,7 +379,7 @@ app.get('/whatsapp', (req, res) => {
       </div>
 
       <p class="text-xs text-slate-400 bg-slate-800/40 p-3 rounded-xl border border-white/5 mb-6 leading-relaxed">
-        When the RO submits the collection bill, automatic WhatsApp receipts will be sent from this number to paid members.
+        Automatic WhatsApp receipts are sent on collection submission, and pending payment reminders (with EMI, penalty &amp; RO contact) are sent twice daily.
       </p>
 
       <!-- Test Message Form -->
@@ -394,23 +528,6 @@ app.get('/whatsapp', (req, res) => {
 </body>
 </html>`);
 });
-
-// Helper for Indian Standard Time (IST) Date YYYY-MM-DD
-const getTodayIST = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
-
-// Utility to calculate dynamic 20 Rs daily late penalty
-const getPenalty = (scheduledDate, scheduleStatus) => {
-  const cleanStatus = scheduleStatus ? String(scheduleStatus).trim() : '';
-  if (cleanStatus === 'Paid' || cleanStatus === 'Verified' || cleanStatus === 'Received') return 0;
-  const todayStr = getTodayIST();
-  const todayObj = new Date(todayStr);
-  const schedObj = new Date(scheduledDate);
-  
-  const diffTime = todayObj - schedObj;
-  const diffDays = Math.floor(diffTime / (1000 * 60 * 60 * 24));
-  
-  return diffDays > 0 ? diffDays * 20 : 0;
-};
 
 // ============================================================
 // CENTRAL EMI STRUCTURE — Single source of truth for all loan amounts
@@ -1037,10 +1154,11 @@ app.post('/api/collections/:id/pay', async (req, res) => {
               });
 
               // Try primary phone; if fails and nominee exists, try nominee
-              const res1 = await whatsappService.sendMessage(phone, receiptText);
+              const sendOpts = { category: 'Collection Receipt', memberName: loan.member_name };
+              const res1 = await whatsappService.sendMessage(phone, receiptText, sendOpts);
               if (!res1.success && primaryPhone && nomineePhone) {
                 console.log(`[WhatsApp] Single pay: primary failed, trying nominee for ${loan.member_name}`);
-                await whatsappService.sendMessage(nomineePhone, receiptText);
+                await whatsappService.sendMessage(nomineePhone, receiptText, sendOpts);
               }
             }
           }
@@ -1577,9 +1695,10 @@ app.post('/api/loans/:loanId/foreclose', async (req, res) => {
             totalLoan: loan.amount_sanctioned
           });
 
-          const res1 = await whatsappService.sendMessage(phone, receiptText);
+          const sendOpts = { category: 'Foreclosure NOC', memberName: loan.member_name };
+          const res1 = await whatsappService.sendMessage(phone, receiptText, sendOpts);
           if (!res1.success && primaryPhone && nomineePhone) {
-            await whatsappService.sendMessage(nomineePhone, receiptText);
+            await whatsappService.sendMessage(nomineePhone, receiptText, sendOpts);
           }
         }
       } catch (waErr) {
@@ -2042,9 +2161,10 @@ app.post('/api/pending-settlement/pay', async (req, res) => {
             remainingBalance: remainingLoanBal
           });
 
-          const res1 = await whatsappService.sendMessage(phone, receiptText);
+          const sendOpts = { category: 'Arrears Settlement', memberName: loan.member_name };
+          const res1 = await whatsappService.sendMessage(phone, receiptText, sendOpts);
           if (!res1.success && primaryPhone && nomineePhone) {
-            await whatsappService.sendMessage(nomineePhone, receiptText);
+            await whatsappService.sendMessage(nomineePhone, receiptText, sendOpts);
           }
         }
       } catch (waErr) {
@@ -2477,9 +2597,10 @@ app.post('/api/savings/withdraw', async (req, res) => {
             remainingBalance: newAvailableBalance,
             notes: notes?.trim() || ''
           });
-          const res1 = await whatsappService.sendMessage(phone, msg);
+          const sendOpts = { category: 'Saving Withdrawal', memberName: targetLoan.member_name };
+          const res1 = await whatsappService.sendMessage(phone, msg, sendOpts);
           if (!res1.success && primaryPhone && nomineePhone) {
-            await whatsappService.sendMessage(nomineePhone, msg);
+            await whatsappService.sendMessage(nomineePhone, msg, sendOpts);
           }
         }
       } catch (waErr) {
@@ -2605,6 +2726,21 @@ app.post('/api/login', async (req, res) => {
     return res.status(500).json({ error: 'Database authentication failed' });
   }
 });
+
+// Serve WhatsApp Admin standalone build if available at /whatsapp-admin
+const whatsappAdminDist = path.join(__dirname, '../whatsapp-admin/dist');
+if (fs.existsSync(whatsappAdminDist)) {
+  app.get('/whatsapp-admin', (req, res, next) => {
+    if (req.originalUrl.split('?')[0] === '/whatsapp-admin') {
+      return res.redirect(301, '/whatsapp-admin/');
+    }
+    return next();
+  });
+  app.use('/whatsapp-admin', express.static(whatsappAdminDist));
+  app.get('/whatsapp-admin/*', (req, res) => {
+    res.sendFile(path.join(whatsappAdminDist, 'index.html'));
+  });
+}
 
 // Serve Static Files from Frontend Dist folder
 app.use(express.static(path.join(__dirname, '../frontend/dist')));
@@ -2987,6 +3123,21 @@ app.listen(PORT, '0.0.0.0', () => {
         });
       }
     }, 60 * 1000); // Every 1 minute
+
+    // Twice-Daily WhatsApp Payment Reminder Scheduler (IST)
+    // Runs every minute in Asia/Kolkata so configured Morning & Evening slots fire accurately + safe catch-up
+    cron.schedule('* * * * *', async () => {
+      await reminderService.checkAndRunScheduledReminders('cron-ist');
+    }, {
+      scheduled: true,
+      timezone: "Asia/Kolkata"
+    });
+
+    setTimeout(() => {
+      reminderService.checkAndRunScheduledReminders('startup-delay');
+    }, 30 * 1000);
+
+    console.log('[Reminders] Twice-daily IST payment reminder scheduler active.');
   } else {
     console.log('[WhatsApp] Local machine detected — skipping auto-connect so Render cloud WhatsApp stays uninterrupted (set ENABLE_WHATSAPP=true to enable locally).');
   }

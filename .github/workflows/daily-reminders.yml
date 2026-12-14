@@ -1,0 +1,48 @@
+name: Twice-Daily Pending Payment Reminders (IST)
+
+on:
+  schedule:
+    # 04:30 UTC = 10:00 AM IST (Morning Pending Reminder)
+    - cron: '30 4 * * *'
+    # 13:00 UTC = 06:30 PM IST (Evening Pending Reminder)
+    - cron: '0 13 * * *'
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: 'Reminder slot (morning, evening, or manual)'
+        required: false
+        default: 'manual'
+      force:
+        description: 'Force resend even if already sent today'
+        required: false
+        default: 'false'
+
+jobs:
+  send-reminders:
+    name: Trigger Pending Member WhatsApp Reminders (IST)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Determine IST Slot & Trigger Backend Reminder Job
+        run: |
+          export TZ="Asia/Kolkata"
+          HOUR_IST=$(date +%H)
+          echo "Current Indian Standard Time (IST): $(date)"
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            SLOT="${{ github.event.inputs.slot }}"
+            FORCE="${{ github.event.inputs.force }}"
+          else
+            if [ "$HOUR_IST" -lt 15 ]; then
+              SLOT="morning"
+            else
+              SLOT="evening"
+            fi
+            FORCE="false"
+          fi
+
+          echo "Triggering slot=$SLOT force=$FORCE..."
+          RESPONSE=$(curl -s -X POST --retry 3 --retry-delay 10 --max-time 60 \
+            -H "Content-Type: application/json" \
+            -d "{\"slot\":\"$SLOT\",\"source\":\"github-actions\",\"force\":$FORCE,\"async\":true}" \
+            https://calloction.onrender.com/api/reminders/run)
+          echo "Server Response: $RESPONSE"

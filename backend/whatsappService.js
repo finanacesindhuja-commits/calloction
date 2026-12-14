@@ -30,6 +30,51 @@ class WhatsAppService {
     this.lastError = null;
     this.waVersion = null;
     this.logoBuffer = null;
+    this.recentActivity = [];
+    this.activityStats = {
+      sentTotal: 0,
+      failedTotal: 0,
+      startedAt: new Date().toISOString()
+    };
+  }
+
+  inferMessageCategory(text = '') {
+    const content = String(text);
+    if (content.includes('PAYMENT REMINDER')) return 'Payment Reminder';
+    if (content.includes('COLLECTION RECEIPT')) return 'Collection Receipt';
+    if (content.includes('LOAN CLOSURE RECEIPT')) return 'Foreclosure NOC';
+    if (content.includes('ARREARS SETTLEMENT RECEIPT')) return 'Arrears Settlement';
+    if (content.includes('SAVING WITHDRAWAL RECEIPT')) return 'Saving Withdrawal';
+    return 'WhatsApp Message';
+  }
+
+  recordActivity({ phone, text, category, memberName, success, error, messageId }) {
+    if (success) this.activityStats.sentTotal += 1;
+    else this.activityStats.failedTotal += 1;
+
+    const preview = String(text || '')
+      .replace(/\*/g, '')
+      .split('\n')
+      .map(l => l.trim())
+      .filter(Boolean)
+      .slice(0, 3)
+      .join(' • ')
+      .slice(0, 180);
+
+    this.recentActivity.unshift({
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      phone: phone || '',
+      category: category || this.inferMessageCategory(text),
+      memberName: memberName || null,
+      preview,
+      success: Boolean(success),
+      error: error || null,
+      messageId: messageId || null,
+      sentAt: new Date().toISOString()
+    });
+    if (this.recentActivity.length > 100) {
+      this.recentActivity.length = 100;
+    }
   }
 
   getLogoBuffer() {
@@ -549,6 +594,20 @@ class WhatsAppService {
   }
 
   async sendMessage(rawPhone, text, options = {}) {
+    const result = await this._deliverMessage(rawPhone, text, options);
+    this.recordActivity({
+      phone: this.formatPhoneNumber(rawPhone) || String(rawPhone || ''),
+      text,
+      category: options.category,
+      memberName: options.memberName,
+      success: result.success,
+      error: result.error,
+      messageId: result.messageId
+    });
+    return result;
+  }
+
+  async _deliverMessage(rawPhone, text, options = {}) {
     const formattedPhone = this.formatPhoneNumber(rawPhone);
     if (!formattedPhone) {
       return { success: false, error: 'Invalid phone number: ' + rawPhone };
@@ -742,6 +801,104 @@ class WhatsAppService {
     return lines.join('\n');
   }
 
+  formatDisplayPhone(phone) {
+    if (!phone) return '';
+    const digits = String(phone).replace(/\D/g, '');
+    if (digits.length === 10) return `+91 ${digits}`;
+    if (digits.length === 12 && digits.startsWith('91')) return `+91 ${digits.slice(2)}`;
+    return String(phone).trim();
+  }
+
+  generatePendingReminderText({
+    memberName,
+    memberNo,
+    centerName,
+    weeks,
+    daysLate,
+    pendingEMITotal,
+    totalPenalty,
+    totalPendingDue,
+    roName,
+    roMobile
+  }) {
+    const weekList = Array.isArray(weeks)
+      ? [...new Set(weeks.map(Number).filter(n => !Number.isNaN(n) && n > 0))].sort((a, b) => a - b)
+      : [];
+
+    let weeksText = '';
+    if (weekList.length > 0 && weekList.length <= 6) {
+      weeksText = `${weekList.length} ${weekList.length === 1 ? 'Week' : 'Weeks'} (${weekList.map(w => `W${w}`).join(', ')})`;
+    } else if (weekList.length > 6) {
+      weeksText = `${weekList.length} Weeks (W${weekList[0]} - W${weekList[weekList.length - 1]})`;
+    }
+
+    const emiVal = Math.max(0, Number(pendingEMITotal) || 0);
+    const penaltyVal = Math.max(0, Number(totalPenalty) || 0);
+    const totalVal = Math.max(0, Number(totalPendingDue) || (emiVal + penaltyVal));
+    const roDisplayPhone = this.formatDisplayPhone(roMobile);
+
+    const lines = [
+      `🔔 *SINDHUJA FINANCE - PAYMENT REMINDER*`,
+      `━━━━━━━━━━━━━━━━━━━━`,
+      `👤 *Name:* ${memberName || 'Member'}`,
+      memberNo && memberNo !== 'N/A' ? `🔢 *Member No:* ${memberNo}` : null,
+      centerName && centerName !== 'N/A' ? `📍 *Center:* ${centerName}` : null,
+      weeksText ? `📆 *Pending Weeks:* ${weeksText}` : null,
+      Number(daysLate) > 0 ? `⏳ *Overdue:* ${Number(daysLate)} ${Number(daysLate) === 1 ? 'Day' : 'Days'}` : null,
+      `━━━━━━━━━━━━━━━━━━━━`,
+      `💵 *Pending EMI (நிலுவை தவணை):* ₹${emiVal.toLocaleString('en-IN')}`,
+      penaltyVal > 0
+        ? `⚠️ *Late Penalty (அபராதம் ₹20/day):* ₹${penaltyVal.toLocaleString('en-IN')}`
+        : `⚠️ *Late Penalty (அபராதம்):* ₹0`,
+      `💰 *Total Payable (மொத்த தொகை):* ₹${totalVal.toLocaleString('en-IN')}`,
+      `━━━━━━━━━━━━━━━━━━━━`,
+      roName ? `👨‍💼 *RO Name:* ${roName}` : null,
+      roDisplayPhone ? `📞 *RO Number:* ${roDisplayPhone}` : null,
+      `━━━━━━━━━━━━━━━━━━━━`,
+      `🙏 தயவுசெய்து நிலுவைத் தொகையை உடனடியாக செலுத்தவும். விவரங்களுக்கு உங்கள் RO-ஐ தொடர்பு கொள்ளவும்.`,
+      `Please pay your pending due at the earliest and contact your RO.`
+    ].filter(Boolean);
+
+    return lines.join('\n');
+  }
+
+  async sendReminderToMember(reminder) {
+    const primaryPhone = reminder.mobileNo || reminder.nomineeMobile || '';
+    const normPrimary = this.formatPhoneNumber(primaryPhone);
+    const normNominee = this.formatPhoneNumber(reminder.nomineeMobile);
+    const hasDistinctNominee = Boolean(
+      reminder.mobileNo &&
+      reminder.nomineeMobile &&
+      normNominee &&
+      normNominee !== normPrimary
+    );
+
+    if (!primaryPhone) {
+      return { success: false, phone: '', sentToNominee: false, error: 'No mobile number available' };
+    }
+
+    const messageText = reminder.messageText || this.generatePendingReminderText(reminder);
+    const sendOpts = { category: 'Payment Reminder', memberName: reminder.memberName };
+    const primaryRes = await this.sendMessage(primaryPhone, messageText, sendOpts);
+
+    if (!primaryRes.success && hasDistinctNominee) {
+      console.log(`[WhatsApp Reminder] ${reminder.memberName}: primary phone failed (${primaryRes.error}), trying nominee (${reminder.nomineeMobile})...`);
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      const nomineeRes = await this.sendMessage(reminder.nomineeMobile, messageText, sendOpts);
+      return {
+        phone: reminder.nomineeMobile,
+        sentToNominee: true,
+        ...nomineeRes
+      };
+    }
+
+    return {
+      phone: primaryPhone,
+      sentToNominee: !reminder.mobileNo && Boolean(reminder.nomineeMobile),
+      ...primaryRes
+    };
+  }
+
   // Send bills to multiple members with rate-limiting safety delay
   // If member's number fails, automatically fallback to nominee number
   async sendBatchBills(bills) {
@@ -751,15 +908,16 @@ class WhatsAppService {
     for (let i = 0; i < bills.length; i++) {
       const bill = bills[i];
       const messageText = this.generateBillReceiptText(bill);
+      const sendOpts = { category: 'Collection Receipt', memberName: bill.memberName };
 
       // Try member phone first
-      let res = await this.sendMessage(bill.phone, messageText);
+      let res = await this.sendMessage(bill.phone, messageText, sendOpts);
 
       // If member phone failed and nominee phone exists, try nominee
       if (!res.success && bill.phone2) {
         console.log(`[WhatsApp] Member ${bill.memberName}: primary phone failed, trying nominee (${bill.phone2})...`);
         await new Promise(resolve => setTimeout(resolve, 1000));
-        const nomineeRes = await this.sendMessage(bill.phone2, messageText);
+        const nomineeRes = await this.sendMessage(bill.phone2, messageText, sendOpts);
         results.push({
           memberName: bill.memberName,
           phone: bill.phone2,
@@ -784,6 +942,13 @@ class WhatsAppService {
     }
 
     return results;
+  }
+
+  getActivity() {
+    return {
+      stats: { ...this.activityStats },
+      recentActivity: [...this.recentActivity]
+    };
   }
 
   getStatus() {

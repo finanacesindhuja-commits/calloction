@@ -272,7 +272,7 @@ export default function PendingSettlement() {
           setNotification({
             type: 'success',
             title: 'All Dues Cleared & Loan Completed!',
-            message: `Entire loan for ${data.closedLoan.member_name} is now paid in full! WhatsApp receipt sent. Would you like to apply for their next loan?`,
+            message: `Entire loan for ${data.closedLoan.member_name} is now paid in full! Would you like to apply for their next loan?`,
             actionBtn: 'Apply Next Loan',
             action: () => {
               const url = `${LOAN_APP_URL}/centers?auto_center_id=${data.closedLoan.center_id}&auto_member_id=${data.closedLoan.member_id}`;
@@ -283,7 +283,7 @@ export default function PendingSettlement() {
           setNotification({
             type: 'success',
             title: 'Settlement Recorded Successfully!',
-            message: `Received ₹${enteredNum.toLocaleString()}! Cleared: ${data.settledWeeks?.join(', ') || 'Partial settlement'}. Remaining Loan Balance: ₹${(data.remainingLoanBalance || 0).toLocaleString()}. WhatsApp receipt dispatched!`
+            message: `Received ₹${enteredNum.toLocaleString()}! Cleared: ${data.settledWeeks?.join(', ') || 'Partial settlement'}. Remaining Loan Balance: ₹${(data.remainingLoanBalance || 0).toLocaleString()}.`
           });
         }
       } else {
@@ -422,24 +422,26 @@ export default function PendingSettlement() {
                 </div>
               </div>
 
-              <button
-                onClick={() => handleOpenSettlement(item.loanId)}
-                className={`w-full py-3.5 rounded-xl font-black text-xs uppercase tracking-wider transition-all flex items-center justify-center gap-2 active:scale-95 shadow-lg ${
-                  item.pendingWeeksCount > 0
-                    ? 'bg-amber-500 hover:bg-amber-400 text-slate-950 shadow-amber-500/20'
-                    : 'bg-blue-600 hover:bg-blue-500 text-white shadow-blue-600/20'
-                }`}
-              >
-                {item.pendingWeeksCount > 0 ? (
-                  <>
-                    <FaReceipt /> Settle Dues ({item.pendingWeeksCount} Wks) <FaArrowRight size={10} />
-                  </>
-                ) : (
-                  <>
-                    <FaHistory /> View History / Foreclose <FaArrowRight size={10} />
-                  </>
-                )}
-              </button>
+              <div className="space-y-2">
+                <button
+                  onClick={() => handleOpenSettlement(item.loanId)}
+                  className={`w-full py-3.5 rounded-xl font-black text-xs uppercase tracking-wider transition-all flex items-center justify-center gap-2 active:scale-95 shadow-lg ${
+                    item.pendingWeeksCount > 0
+                      ? 'bg-amber-500 hover:bg-amber-400 text-slate-950 shadow-amber-500/20'
+                      : 'bg-blue-600 hover:bg-blue-500 text-white shadow-blue-600/20'
+                  }`}
+                >
+                  {item.pendingWeeksCount > 0 ? (
+                    <>
+                      <FaReceipt /> Settle Dues ({item.pendingWeeksCount} Wks) <FaArrowRight size={10} />
+                    </>
+                  ) : (
+                    <>
+                      <FaHistory /> View History / Foreclose <FaArrowRight size={10} />
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
           ))}
         </div>

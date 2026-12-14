@@ -65,6 +65,8 @@ dist-ssr
 *.local
 !frontend/dist/
 !frontend/dist/**
+!whatsapp-admin/dist/
+!whatsapp-admin/dist/**
 
 # Environment variables
 .env
@@ -79,9 +81,10 @@ dist-ssr
 *.njsproj
 *.sw?
 
-# WhatsApp Baileys Auth Session
+# WhatsApp Baileys Auth Session & Reminder Cache
 auth_info_baileys/
 backend/auth_info_baileys/
+backend/reminder_cache/
 
 # Scratch & temporary files
 scratch/

@@ -3,7 +3,7 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import {
   FaSignOutAlt, FaShieldAlt, FaBars, FaTimes, FaChartPie,
   FaListUl, FaFileInvoiceDollar, FaUsers, FaChartLine, FaCheckCircle,
-  FaHandHoldingUsd, FaCoins, FaWhatsapp, FaWallet
+  FaHandHoldingUsd, FaCoins, FaWallet, FaWhatsapp
 } from 'react-icons/fa';
 import API_URL from '../apiConfig';
 
@@ -31,7 +31,6 @@ export default function Layout({ children }) {
     fetchStats();
     fetchWaStatus();
 
-    // Poll WhatsApp status every 20 seconds so user always sees live status without testing
     const waInterval = setInterval(fetchWaStatus, 20000);
 
     // Global listeners for realtime Collection UI updates
@@ -225,23 +224,20 @@ export default function Layout({ children }) {
           </div>
 
           <div className="flex items-center gap-3">
-            {/* WhatsApp Live Status Pill */}
-            <a
-              href={`${API_URL || ''}/whatsapp`}
-              target="_blank"
-              rel="noopener noreferrer"
-              title={waStatus.isConnected ? 'WhatsApp Active & Connected' : 'WhatsApp Disconnected - Click to Scan QR'}
-              className={`flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-bold transition-all border shadow-sm ${
+            {/* Read-Only WhatsApp Status Indication */}
+            <div
+              title={waStatus.isConnected ? 'WhatsApp Auto-Receipt Active' : 'WhatsApp Offline (Connect via WhatsApp Admin)'}
+              className={`flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-bold border shadow-sm select-none ${
                 waStatus.loading
                   ? 'bg-slate-800/60 border-slate-700 text-slate-400'
                   : waStatus.isConnected
-                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400 hover:bg-emerald-500/20'
-                  : 'bg-rose-500/10 border-rose-500/30 text-rose-400 hover:bg-rose-500/20 animate-pulse'
+                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400'
+                  : 'bg-rose-500/10 border-rose-500/30 text-rose-400'
               }`}
             >
               <FaWhatsapp className={waStatus.isConnected ? 'text-emerald-400 text-sm' : 'text-rose-400 text-sm'} />
               <span className="hidden sm:inline">
-                {waStatus.loading ? 'Checking...' : waStatus.isConnected ? 'WA Active' : 'Scan WA QR'}
+                {waStatus.loading ? 'Checking...' : waStatus.isConnected ? 'WA Active' : 'WA Offline'}
               </span>
               <span
                 className={`w-2 h-2 rounded-full ${
@@ -252,7 +248,7 @@ export default function Layout({ children }) {
                     : 'bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.8)]'
                 }`}
               />
-            </a>
+            </div>
 
             <div className="text-right hidden sm:block">
               <p className="text-xs font-black text-white leading-none mb-1">{userName || 'Relationship Officer'}</p>
