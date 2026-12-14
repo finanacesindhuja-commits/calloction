@@ -2688,18 +2688,33 @@ function setLastSyncDate(dateStr) {
   }
 }
 
-async function fetchNormalizedPendingRecords() {
-  const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+async function fetchNormalizedPendingRecords({ includeToday = null } = {}) {
+  const now = new Date();
+  const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(now);
+  const currentHourIST = parseInt(
+    new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', hour: 'numeric', hourCycle: 'h23' }).format(now),
+    10
+  );
 
-  // Fetch all unpaid pending schedules up to today using pagination (avoids Supabase 1,000-row cap)
+  // Business rule: Today's (on-day) collections are only added to Google Sheet AFTER 6:00 PM IST (18:00).
+  // Before 6:00 PM IST, sync only overdue schedules from previous days (scheduled_date < today).
+  const shouldIncludeToday = includeToday !== null ? Boolean(includeToday) : currentHourIST >= 18;
+  const cutoffMode = shouldIncludeToday ? 'AFTER_6PM' : 'BEFORE_6PM';
+
+  // Fetch all unpaid pending schedules matching cutoff using pagination (avoids Supabase 1,000-row cap)
   const schedules = [];
   const pageSize = 1000;
   let from = 0;
   while (true) {
-    const { data: page, error: schError } = await supabase
+    let query = supabase
       .from('collection_schedules')
-      .select('id, amount, status, collected_amount, scheduled_date, member_id, loan_id, center_id, center_name, member_name, week_number')
-      .lte('scheduled_date', today)
+      .select('id, amount, status, collected_amount, scheduled_date, member_id, loan_id, center_id, center_name, member_name, week_number');
+
+    query = shouldIncludeToday
+      ? query.lte('scheduled_date', today)
+      : query.lt('scheduled_date', today);
+
+    const { data: page, error: schError } = await query
       .not('status', 'in', '("Paid","Received","Verified")')
       .order('scheduled_date', { ascending: true })
       .range(from, from + pageSize - 1);
@@ -2712,7 +2727,7 @@ async function fetchNormalizedPendingRecords() {
   }
 
   if (schedules.length === 0) {
-    return { today, records: [], signature: `${today}|EMPTY` };
+    return { today, currentHourIST, shouldIncludeToday, records: [], signature: `${today}|${cutoffMode}|EMPTY` };
   }
 
   // 1. Fetch centers for name lookup fallback
@@ -2821,11 +2836,11 @@ async function fetchNormalizedPendingRecords() {
     return Number(a.scheduleId) - Number(b.scheduleId);
   });
 
-  const signature = `${today}|${records.map(r => `${r.scheduleId}:${r.baseAmount}:${r.collectedAmount}:${r.status}`).join(',')}`;
-  return { today, records, signature };
+  const signature = `${today}|${cutoffMode}|${records.map(r => `${r.scheduleId}:${r.baseAmount}:${r.collectedAmount}:${r.status}`).join(',')}`;
+  return { today, currentHourIST, shouldIncludeToday, records, signature };
 }
 
-async function syncAllPendingToGoogleSheets({ force = false, prefetched = null } = {}) {
+async function syncAllPendingToGoogleSheets({ force = false, includeToday = null, prefetched = null } = {}) {
   if (isGoogleSheetsSyncRunning) {
     console.log('[Google Sheets Sync] Sync already in progress — skipping duplicate trigger.');
     return { syncedCount: 0, skipped: true, reason: 'Sync already in progress' };
@@ -2837,20 +2852,24 @@ async function syncAllPendingToGoogleSheets({ force = false, prefetched = null }
 
   isGoogleSheetsSyncRunning = true;
   try {
-    console.log('[Google Sheets Sync] Starting full pending sync (exact DB values, date-wise)...');
-    const { today, records, signature } = prefetched || await fetchNormalizedPendingRecords();
+    const snapshot = prefetched || await fetchNormalizedPendingRecords({ includeToday });
+    const { today, shouldIncludeToday, records, signature } = snapshot;
+    console.log(`[Google Sheets Sync] Starting full pending sync (includeToday=${shouldIncludeToday}, count=${records.length})...`);
 
     const syncRes = await syncToGoogleSheets('ADD_PENDING', { records });
     if (syncRes?.ok) {
-      setLastSyncDate(today);
+      if (shouldIncludeToday) {
+        setLastSyncDate(today);
+      }
       lastGoogleSheetsSyncAt = Date.now();
       lastSyncedSignature = signature;
-      console.log(`[Google Sheets Sync] Synced ${records.length} pending records (strictly date-wise).`);
+      console.log(`[Google Sheets Sync] Synced ${records.length} pending records (strictly date-wise, includeToday=${shouldIncludeToday}).`);
     } else {
       console.error(`[Google Sheets Sync] Sync failed for ${records.length} records: ${syncRes?.error || 'Unknown error'}`);
     }
     return {
       syncedCount: records.length,
+      includeToday: shouldIncludeToday,
       synced: Boolean(syncRes?.ok),
       sheetResponse: syncRes?.data || null,
       error: syncRes?.error || null
@@ -2865,21 +2884,13 @@ async function checkAndRunDailySync(triggerSource = 'schedule') {
   try {
     if (isGoogleSheetsSyncRunning) return;
 
-    const now = new Date();
-    const todayIST = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(now);
-    const currentHourIST = parseInt(
-      new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', hour: 'numeric', hourCycle: 'h23' }).format(now),
-      10
-    );
-
-    const lastSync = getLastSyncDate();
-    const isDaily6PmDue = currentHourIST >= 18 && lastSync !== todayIST;
-
     const snapshot = await fetchNormalizedPendingRecords();
+    const lastSync = getLastSyncDate();
+    const isDaily6PmDue = snapshot.currentHourIST >= 18 && lastSync !== snapshot.today;
     const hasDrifted = lastSyncedSignature === null || snapshot.signature !== lastSyncedSignature;
 
     if (isDaily6PmDue || hasDrifted) {
-      console.log(`[Google Sheets Sync] Triggering sync (source: ${triggerSource}, daily6pm: ${isDaily6PmDue}, drifted: ${hasDrifted}, count: ${snapshot.records.length})...`);
+      console.log(`[Google Sheets Sync] Triggering sync (source: ${triggerSource}, hourIST: ${snapshot.currentHourIST}, includeToday: ${snapshot.shouldIncludeToday}, daily6pm: ${isDaily6PmDue}, drifted: ${hasDrifted}, count: ${snapshot.records.length})...`);
       const res = await syncAllPendingToGoogleSheets({ force: true, prefetched: snapshot });
       if (res.synced) {
         console.log(`[Google Sheets Sync] Sync completed successfully (${res.syncedCount} records).`);
@@ -2894,7 +2905,10 @@ async function checkAndRunDailySync(triggerSource = 'schedule') {
 app.post('/api/admin/sync-sheets', async (req, res) => {
   try {
     const force = req.body?.force === true || req.query?.force === 'true';
-    const result = await syncAllPendingToGoogleSheets({ force });
+    const includeToday = req.body?.includeToday !== undefined
+      ? Boolean(req.body.includeToday)
+      : (req.query?.includeToday !== undefined ? req.query.includeToday === 'true' : null);
+    const result = await syncAllPendingToGoogleSheets({ force, includeToday });
     if (!result.synced && !result.skipped) {
       return res.status(502).json({
         message: 'Google Sheets sync failed',
