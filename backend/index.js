@@ -2963,21 +2963,33 @@ app.listen(PORT, '0.0.0.0', () => {
     checkAndRunDailySync('watchdog-5min');
   }, 5 * 60 * 1000);
 
-  // Initialize WhatsApp Automation Engine
-  whatsappService.init().catch(err => {
-    console.error('[WhatsApp] Failed to start WhatsApp engine:', err.message);
-  });
+  // Initialize WhatsApp Automation Engine ONLY on Render cloud (or when ENABLE_WHATSAPP=true locally)
+  // Prevents a local dev/PC instance from conflicting (Code 440) with the live cloud WhatsApp session
+  const isRenderCloud = Boolean(
+    process.env.RENDER ||
+    process.env.RENDER_SERVICE_ID ||
+    process.env.RENDER_INSTANCE_ID ||
+    process.env.ENABLE_WHATSAPP === 'true'
+  );
 
-  // WhatsApp Watchdog: Check every 1 minute — auto-reinitialize only if truly idle/disconnected
-  setInterval(() => {
-    const status = whatsappService.getStatus();
-    if (status.status === 'DISCONNECTED' && !whatsappService.isInitializing && !whatsappService.isResetting && !whatsappService.reconnectTimer) {
-      console.log('[WhatsApp Watchdog] Disconnected detected — attempting auto-reconnect...');
-      whatsappService.init().catch(err => {
-        console.error('[WhatsApp Watchdog] Reconnect failed:', err.message);
-      });
-    }
-  }, 60 * 1000); // Every 1 minute
+  if (isRenderCloud) {
+    whatsappService.init().catch(err => {
+      console.error('[WhatsApp] Failed to start WhatsApp engine:', err.message);
+    });
+
+    // WhatsApp Watchdog: Check every 1 minute — auto-reinitialize only if truly idle/disconnected
+    setInterval(() => {
+      const status = whatsappService.getStatus();
+      if (status.status === 'DISCONNECTED' && !whatsappService.isInitializing && !whatsappService.isResetting && !whatsappService.reconnectTimer) {
+        console.log('[WhatsApp Watchdog] Disconnected detected — attempting auto-reconnect...');
+        whatsappService.init().catch(err => {
+          console.error('[WhatsApp Watchdog] Reconnect failed:', err.message);
+        });
+      }
+    }, 60 * 1000); // Every 1 minute
+  } else {
+    console.log('[WhatsApp] Local machine detected — skipping auto-connect so Render cloud WhatsApp stays uninterrupted (set ENABLE_WHATSAPP=true to enable locally).');
+  }
 
   // LAYER 5: Render Free Tier Keep-Alive Self-Pinger
   // Keeps the Render Free web service permanently awake 24/7 (Never Sleeps, Zero Cold Starts)
