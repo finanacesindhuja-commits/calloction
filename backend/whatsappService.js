@@ -8,6 +8,7 @@ const zlib = require('zlib');
 
 const AUTH_FOLDER = path.join(__dirname, 'auth_info_baileys');
 const SESSION_BUNDLE_FILE = 'session_bundle.json.gz';
+const SESSION_BACKUP_FILE = 'session_bundle_backup.json.gz';
 const LOGO_PATH = path.join(__dirname, 'assets', 'sindhuja-logo.jpg');
 const LOGO_THUMB_PATH = path.join(__dirname, 'assets', 'sindhuja-logo-thumb.jpg');
 
@@ -32,10 +33,13 @@ class WhatsAppService {
     this.cloudRestored = false;
     this.lastCloudSyncAt = null;
     this.consecutiveFailures = 0;
+    this.fatalDisconnectCount = 0;
     this.lastError = null;
     this.waVersion = null;
     this.logoBuffer = null;
     this.logoThumbBase64 = null;
+    this.sendQueue = Promise.resolve();
+    this.waExistsCache = new Map();
     this.recentActivity = [];
     this.activityStats = {
       sentTotal: 0,
@@ -151,59 +155,96 @@ class WhatsAppService {
     }
   }
 
-  async downloadAuthFromSupabase() {
+  async downloadBundleObject(objectName) {
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const { data, error } = await this.supabase.storage
+          .from(this.supabaseBucket)
+          .download(objectName);
+
+        if (data && !error) {
+          const buffer = Buffer.from(await data.arrayBuffer());
+          const decompressed = zlib.gunzipSync(buffer).toString('utf8');
+          const bundle = JSON.parse(decompressed);
+          if (!bundle || typeof bundle !== 'object' || !bundle['creds.json']) {
+            console.warn(`[WhatsApp] "${objectName}" is missing creds.json.`);
+            return null;
+          }
+          const parsedCreds = JSON.parse(bundle['creds.json']);
+          if (!parsedCreds?.registered && !parsedCreds?.me?.id) {
+            console.warn(`[WhatsApp] "${objectName}" contains unregistered creds.`);
+            return null;
+          }
+          return { bundle, sizeKB: Math.round(buffer.length / 1024) };
+        }
+
+        const errText = String(error?.message || '').toLowerCase();
+        if (error?.statusCode === '404' || errText.includes('not found') || errText.includes('object not found')) {
+          return null;
+        }
+        if (attempt < 3) {
+          console.warn(`[WhatsApp] "${objectName}" download attempt ${attempt} failed (${error?.message || 'unknown'}), retrying in 2s...`);
+          await new Promise(resolve => setTimeout(resolve, 2000));
+        }
+      } catch (bundleErr) {
+        if (attempt < 3) {
+          console.warn(`[WhatsApp] "${objectName}" download attempt ${attempt} error (${bundleErr.message}), retrying in 2s...`);
+          await new Promise(resolve => setTimeout(resolve, 2000));
+        }
+      }
+    }
+    return null;
+  }
+
+  async downloadAuthFromSupabase(forceOverwrite = false) {
     if (!this.initSupabase()) return false;
     try {
       if (!fs.existsSync(AUTH_FOLDER)) {
         fs.mkdirSync(AUTH_FOLDER, { recursive: true });
       }
 
-      console.log('[WhatsApp] Checking Supabase cloud storage for saved session...');
+      console.log(`[WhatsApp] Checking Supabase cloud storage for saved session${forceOverwrite ? ' (force restore)' : ''}...`);
 
-      // 1. First priority: Check and download single compressed session bundle (with transient retry protection)
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        try {
-          const { data, error } = await this.supabase.storage
-            .from(this.supabaseBucket)
-            .download(SESSION_BUNDLE_FILE);
+      // 1. Try primary bundle first, then fallback to golden backup bundle
+      const restored = (await this.downloadBundleObject(SESSION_BUNDLE_FILE)) ||
+        (await this.downloadBundleObject(SESSION_BACKUP_FILE));
 
-          if (data && !error) {
-            const buffer = Buffer.from(await data.arrayBuffer());
-            const decompressed = zlib.gunzipSync(buffer).toString('utf8');
-            const bundle = JSON.parse(decompressed);
-            let restoredCount = 0;
-            for (const [file, content] of Object.entries(bundle)) {
-              fs.writeFileSync(path.join(AUTH_FOLDER, file), content, 'utf8');
-              restoredCount++;
+      if (restored) {
+        if (forceOverwrite && fs.existsSync(AUTH_FOLDER)) {
+          for (const existingFile of fs.readdirSync(AUTH_FOLDER)) {
+            if (existingFile.endsWith('.json')) {
+              try { fs.unlinkSync(path.join(AUTH_FOLDER, existingFile)); } catch (_) {}
             }
-            this.cloudRestored = fs.existsSync(path.join(AUTH_FOLDER, 'creds.json'));
-            this.lastCloudSyncAt = new Date().toISOString();
-            console.log(`[WhatsApp] Restored session bundle (${restoredCount} files, ${Math.round(buffer.length / 1024)} KB) from Supabase cloud. Has creds: ${this.cloudRestored}`);
-            return this.cloudRestored;
-          }
-
-          const errText = String(error?.message || '').toLowerCase();
-          if (error?.statusCode === '404' || errText.includes('not found') || errText.includes('object not found')) {
-            break;
-          }
-          if (attempt < 3) {
-            console.warn(`[WhatsApp] Session bundle download attempt ${attempt} failed (${error?.message || 'unknown'}), retrying in 2s...`);
-            await new Promise(resolve => setTimeout(resolve, 2000));
-          }
-        } catch (bundleErr) {
-          if (attempt < 3) {
-            console.warn(`[WhatsApp] Session bundle download attempt ${attempt} error (${bundleErr.message}), retrying in 2s...`);
-            await new Promise(resolve => setTimeout(resolve, 2000));
           }
         }
+        let restoredCount = 0;
+        for (const [file, content] of Object.entries(restored.bundle)) {
+          if (!file.endsWith('.json') || typeof content !== 'string') continue;
+          try {
+            JSON.parse(content);
+            fs.writeFileSync(path.join(AUTH_FOLDER, file), content, 'utf8');
+            restoredCount++;
+          } catch (_) {
+            console.warn(`[WhatsApp] Skipped invalid JSON entry "${file}" during cloud restore.`);
+          }
+        }
+        this.cloudRestored = fs.existsSync(path.join(AUTH_FOLDER, 'creds.json'));
+        this.lastCloudSyncAt = new Date().toISOString();
+        console.log(`[WhatsApp] Restored session bundle (${restoredCount} files, ${restored.sizeKB} KB) from Supabase cloud. Has creds: ${this.cloudRestored}`);
+        return this.cloudRestored;
       }
 
-      // 2. If local session already exists, save it to the cloud bundle right now
+      // 2. If local session already exists and is registered, save it to the cloud bundle right now
       if (fs.existsSync(path.join(AUTH_FOLDER, 'creds.json'))) {
-        console.log('[WhatsApp] Local creds found. Initializing cloud session bundle...');
-        await this.saveSessionToSupabase();
-        this.cloudRestored = true;
-        return true;
+        try {
+          const localCreds = JSON.parse(fs.readFileSync(path.join(AUTH_FOLDER, 'creds.json'), 'utf8'));
+          if (localCreds?.registered || localCreds?.me?.id) {
+            console.log('[WhatsApp] Local registered creds found. Initializing cloud session bundle...');
+            await this.saveSessionToSupabase({ updateBackup: true });
+            this.cloudRestored = true;
+            return true;
+          }
+        } catch (_) {}
       }
 
       // 3. Legacy migration: check if older individual files exist in Supabase storage
@@ -220,7 +261,7 @@ class WhatsAppService {
         offset += files.length;
       }
 
-      const individualFiles = allFiles.filter(f => f.name && f.name.endsWith('.json') && f.name !== SESSION_BUNDLE_FILE);
+      const individualFiles = allFiles.filter(f => f.name && f.name.endsWith('.json') && f.name !== SESSION_BUNDLE_FILE && f.name !== SESSION_BACKUP_FILE);
       if (individualFiles.length === 0) {
         console.log('[WhatsApp] No existing session found in Supabase cloud storage.');
         return false;
@@ -261,20 +302,20 @@ class WhatsAppService {
     }
   }
 
-  async saveSessionToSupabase() {
-    if (!this.initSupabase()) return;
+  async saveSessionToSupabase({ updateBackup = false } = {}) {
+    if (!this.initSupabase()) return false;
     const credsPath = path.join(AUTH_FOLDER, 'creds.json');
     if (!fs.existsSync(AUTH_FOLDER) || !fs.existsSync(credsPath)) {
-      return;
+      return false;
     }
     // Only backup registered/paired sessions so unregistered QR-temp creds don't pollute cloud storage
     try {
       const credsData = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
       if (!credsData?.registered && !credsData?.me?.id) {
-        return;
+        return false;
       }
     } catch (_) {
-      return;
+      return false;
     }
     if (this.isSyncing) {
       this.pendingResync = true;
@@ -286,12 +327,16 @@ class WhatsAppService {
       const files = fs.readdirSync(AUTH_FOLDER);
       const bundle = {};
       for (const f of files) {
-        if (f.endsWith('.json')) {
-          bundle[f] = fs.readFileSync(path.join(AUTH_FOLDER, f), 'utf8');
-        }
+        if (!f.endsWith('.json')) continue;
+        try {
+          const raw = fs.readFileSync(path.join(AUTH_FOLDER, f), 'utf8');
+          if (!raw) continue;
+          JSON.parse(raw); // Skip half-written files so Supabase Storage stays atomic and uncorrupted
+          bundle[f] = raw;
+        } catch (_) {}
       }
+      if (!bundle['creds.json']) return false;
       const count = Object.keys(bundle).length;
-      if (count === 0) return false;
 
       const compressed = zlib.gzipSync(Buffer.from(JSON.stringify(bundle)));
       const { error } = await this.supabase.storage
@@ -304,12 +349,21 @@ class WhatsAppService {
       if (error) {
         console.error('[WhatsApp] Failed to upload session bundle:', error.message);
         return false;
-      } else {
-        this.cloudRestored = true;
-        this.lastCloudSyncAt = new Date().toISOString();
-        console.log(`[WhatsApp] Backed up session bundle (${count} files, ${Math.round(compressed.length / 1024)} KB) to Supabase cloud.`);
-        return true;
       }
+
+      if (updateBackup) {
+        await this.supabase.storage
+          .from(this.supabaseBucket)
+          .upload(SESSION_BACKUP_FILE, compressed, {
+            contentType: 'application/gzip',
+            upsert: true
+          }).catch(() => {});
+      }
+
+      this.cloudRestored = true;
+      this.lastCloudSyncAt = new Date().toISOString();
+      console.log(`[WhatsApp] Backed up session bundle (${count} files, ${Math.round(compressed.length / 1024)} KB) to Supabase cloud.`);
+      return true;
     } catch (err) {
       console.error('[WhatsApp] Error saving session bundle to Supabase:', err.message);
       return false;
@@ -349,21 +403,23 @@ class WhatsAppService {
 
   startKeepAlive() {
     this.stopKeepAlive();
-    // Lightweight socket check every 3 minutes (Baileys handles 25s WebSocket keepAlive pings natively)
-    this.keepAliveTimer = setInterval(async () => {
-      if (this.connectionStatus === 'CONNECTED' && this.sock && !this.isShuttingDown) {
-        try {
-          await this.sock.sendPresenceUpdate('available');
-        } catch (e) {
-          // Silent ignore ping errors
+    // Passive socket health check every 60s (Baileys sends native WebSocket ping frames every 25s;
+    // avoid spamming sendPresenceUpdate('available') when idle to prevent anti-bot disconnects)
+    this.keepAliveTimer = setInterval(() => {
+      if (this.connectionStatus === 'CONNECTED' && !this.isShuttingDown) {
+        const wsOpen = this.sock?.ws?.isOpen;
+        if (this.sock && wsOpen === false && !this.isInitializing && !this.reconnectTimer) {
+          console.warn('[WhatsApp] WebSocket closed unexpectedly — scheduling reconnect...');
+          this.connectionStatus = 'DISCONNECTED';
+          this.scheduleReconnect(1500);
         }
       }
-    }, 180000);
+    }, 60000);
 
-    // Periodic safety backup to Supabase Storage every 10 minutes while connected
+    // Periodic safety backup to Supabase Storage (both primary & golden backup) every 10 minutes while connected
     this.periodicBackupTimer = setInterval(() => {
       if (this.connectionStatus === 'CONNECTED' && !this.isSyncing && !this.isShuttingDown) {
-        this.saveSessionToSupabase().catch(err => {
+        this.saveSessionToSupabase({ updateBackup: true }).catch(err => {
           console.error('[WhatsApp] Periodic cloud backup error:', err.message);
         });
       }
@@ -423,7 +479,7 @@ class WhatsAppService {
     try {
       this.pendingResync = false;
       this.isSyncing = false;
-      await this.saveSessionToSupabase();
+      await this.saveSessionToSupabase({ updateBackup: true });
     } catch (e) {
       console.error('[WhatsApp] Shutdown session flush error:', e.message);
     }
@@ -465,15 +521,23 @@ class WhatsAppService {
         fs.mkdirSync(AUTH_FOLDER, { recursive: true });
       }
 
-      // 2. Only restore from Supabase cloud if NO local session exists on disk
-      // (CRUCIAL: Prevents overwriting newest active cryptographic keys with stale cloud snapshots on reconnect!)
-      const hasLocalCreds = fs.existsSync(path.join(AUTH_FOLDER, 'creds.json'));
-      if (!hasLocalCreds) {
-        console.log('[WhatsApp] No local session on disk. Checking Supabase cloud storage for saved session bundle...');
+      // 2. Only restore from Supabase cloud if NO registered local session exists on disk
+      // (CRUCIAL: Prevents overwriting newest active cryptographic keys with stale cloud snapshots on reconnect,
+      // while ensuring unpaired temp creds never block restoring a valid session from Supabase!)
+      let hasRegisteredLocalCreds = false;
+      const credsFile = path.join(AUTH_FOLDER, 'creds.json');
+      if (fs.existsSync(credsFile)) {
+        try {
+          const parsedCreds = JSON.parse(fs.readFileSync(credsFile, 'utf8'));
+          hasRegisteredLocalCreds = Boolean(parsedCreds?.registered || parsedCreds?.me?.id);
+        } catch (_) {}
+      }
+      if (!hasRegisteredLocalCreds) {
+        console.log('[WhatsApp] No registered local session on disk. Checking Supabase cloud storage for saved session bundle...');
         await this.ensureBucketExists();
-        await this.downloadAuthFromSupabase();
+        await this.downloadAuthFromSupabase(true);
       } else {
-        console.log('[WhatsApp] Active local session found on disk. Preserving local encryption keys.');
+        console.log('[WhatsApp] Active registered local session found on disk. Preserving local encryption keys.');
       }
 
       const { state, saveCreds } = await useMultiFileAuthState(AUTH_FOLDER);
@@ -543,6 +607,7 @@ class WhatsAppService {
           this.qrCodeDataUrl = null;
           this.qrGeneratedAt = null;
           this.consecutiveFailures = 0;
+          this.fatalDisconnectCount = 0;
           this.lastError = null;
           const userJid = this.sock.user?.id || '';
           const phone = userJid.split(':')[0] || userJid.split('@')[0];
@@ -552,8 +617,10 @@ class WhatsAppService {
           };
           console.log(`[WhatsApp] Connected successfully as ${this.connectedUser.phone} (${this.connectedUser.name})!`);
           this.startKeepAlive();
-          // Backup session bundle to Supabase cloud
-          this.triggerSessionSync(1000);
+          // Save golden session backup to Supabase cloud storage
+          this.saveSessionToSupabase({ updateBackup: true }).catch(() => {
+            this.triggerSessionSync(1000);
+          });
         }
 
         if (connection === 'close') {
@@ -578,22 +645,47 @@ class WhatsAppService {
           console.log(`[WhatsApp] Connection closed. StatusCode: ${statusCode}. Registered: ${isRegistered}. LoggedOut: ${isLoggedOut}. Error: ${errMsg}`);
 
           if (isLoggedOut || isFatalUnregisteredOrRejected) {
-            console.log(`[WhatsApp] Fatal session error (code ${statusCode}). Cleaning credentials to generate fresh QR...`);
-            this.consecutiveFailures = 0;
-            await this.resetAuth(false);
-            this.scheduleReconnect(1000);
+            if (!isRegistered) {
+              // Unpaired temp QR session: reset local files only (never wipe cloud backup)
+              this.consecutiveFailures = 0;
+              this.fatalDisconnectCount = 0;
+              await this.resetAuth(false, { clearCloud: false });
+              this.scheduleReconnect(1000);
+            } else {
+              // Paired session: NEVER immediately wipe Supabase Storage!
+              // First retry reconnecting (attempts 1-2), then restore fresh from Supabase cloud backup (attempt 3),
+              // and only reset local disk (preserving cloud backup) if WhatsApp permanently rejects 4+ times (device unlinked on phone).
+              this.fatalDisconnectCount++;
+              if (this.fatalDisconnectCount <= 2) {
+                const retryMs = this.fatalDisconnectCount * 3000;
+                console.warn(`[WhatsApp] Code ${statusCode} on paired session (attempt ${this.fatalDisconnectCount}/4). Preserving Supabase session and retrying in ${retryMs / 1000}s...`);
+                this.scheduleReconnect(retryMs);
+              } else if (this.fatalDisconnectCount === 3) {
+                console.warn(`[WhatsApp] Code ${statusCode} persisted (attempt 3/4). Restoring clean session from Supabase Storage before reconnecting...`);
+                await this.downloadAuthFromSupabase(true);
+                this.scheduleReconnect(2000);
+              } else {
+                console.error(`[WhatsApp] Device unlinked or permanently rejected by WhatsApp (code ${statusCode} after 4 attempts). Switching local state to QR mode while preserving cloud backup.`);
+                this.consecutiveFailures = 0;
+                this.fatalDisconnectCount = 0;
+                await this.resetAuth(false, { clearCloud: false });
+                this.lastError = `Device unlinked from phone (Code ${statusCode}) — scan QR to re-link`;
+                this.scheduleReconnect(1000);
+              }
+            }
           } else if (statusCode === 515) {
             // Code 515 = restartRequired (stream restart required after QR pairing) - reconnect immediately
             console.log('[WhatsApp] Stream restart required (code 515). Reconnecting in 500ms...');
             this.consecutiveFailures = 0;
+            this.fatalDisconnectCount = 0;
             this.scheduleReconnect(500);
           } else if (statusCode === 440) {
             // Code 440 = connectionReplaced - NEVER wipe a paired session; back off cleanly
             this.consecutiveFailures++;
             if (!isRegistered && this.consecutiveFailures >= 3) {
-              console.log('[WhatsApp] Repeated 440 on unpaired session. Resetting auth for clean QR...');
+              console.log('[WhatsApp] Repeated 440 on unpaired session. Resetting local auth for clean QR...');
               this.consecutiveFailures = 0;
-              await this.resetAuth(false);
+              await this.resetAuth(false, { clearCloud: false });
               this.scheduleReconnect(1500);
             } else {
               const backoffMs = Math.min(30000, 5000 * this.consecutiveFailures);
@@ -603,9 +695,9 @@ class WhatsAppService {
           } else {
             this.consecutiveFailures++;
             if (!isRegistered && this.consecutiveFailures >= 3) {
-              console.log(`[WhatsApp] ${this.consecutiveFailures} consecutive failures on unpaired session (${this.lastError}). Clearing stale files for fresh QR...`);
+              console.log(`[WhatsApp] ${this.consecutiveFailures} consecutive failures on unpaired session (${this.lastError}). Clearing stale local files for fresh QR...`);
               this.consecutiveFailures = 0;
-              await this.resetAuth(false);
+              await this.resetAuth(false, { clearCloud: false });
               this.scheduleReconnect(1000);
             } else {
               // Paired session: NEVER auto-delete credentials on transient drops/timeouts! Use exponential backoff.
@@ -629,7 +721,7 @@ class WhatsAppService {
     }
   }
 
-  async resetAuth(triggerInit = true) {
+  async resetAuth(triggerInit = true, { clearCloud = false } = {}) {
     if (this.isResetting) return;
     this.isResetting = true;
     try {
@@ -637,8 +729,8 @@ class WhatsAppService {
       this.qrCodeDataUrl = null;
       this.qrGeneratedAt = null;
       this.connectionStatus = 'DISCONNECTED';
-      this.cloudRestored = false;
       this.consecutiveFailures = 0;
+      this.fatalDisconnectCount = 0;
       this.stopKeepAlive();
 
       if (this.reconnectTimer) {
@@ -659,10 +751,12 @@ class WhatsAppService {
         fs.rmSync(AUTH_FOLDER, { recursive: true, force: true });
       }
 
-      // Wipe Supabase cloud session bundle and legacy files
-      if (this.initSupabase()) {
+      // ONLY wipe Supabase cloud storage when the user explicitly clicks Disconnect / Fresh QR!
+      if (clearCloud && this.initSupabase()) {
+        this.cloudRestored = false;
+        this.lastCloudSyncAt = null;
         try {
-          await this.supabase.storage.from(this.supabaseBucket).remove([SESSION_BUNDLE_FILE]);
+          await this.supabase.storage.from(this.supabaseBucket).remove([SESSION_BUNDLE_FILE, SESSION_BACKUP_FILE]);
           const { data: files } = await this.supabase.storage
             .from(this.supabaseBucket)
             .list('', { limit: 1000 });
@@ -670,7 +764,7 @@ class WhatsAppService {
             const names = files.map(f => f.name).filter(Boolean);
             await this.supabase.storage.from(this.supabaseBucket).remove(names);
           }
-          console.log('[WhatsApp] Cleared session files from Supabase cloud storage.');
+          console.log('[WhatsApp] Explicitly cleared session files from Supabase cloud storage.');
         } catch (e) {
           console.error('[WhatsApp] Error clearing Supabase session files:', e.message);
         }
@@ -682,6 +776,26 @@ class WhatsAppService {
       if (triggerInit) {
         this.scheduleReconnect(500);
       }
+    }
+  }
+
+  async restoreFromCloud() {
+    if (this.isResetting) return false;
+    this.isResetting = true;
+    try {
+      this.stopKeepAlive();
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      this.cleanupSocket();
+      const restored = await this.downloadAuthFromSupabase(true);
+      this.consecutiveFailures = 0;
+      this.fatalDisconnectCount = 0;
+      return restored;
+    } finally {
+      this.isResetting = false;
+      this.scheduleReconnect(500);
     }
   }
 
@@ -697,8 +811,14 @@ class WhatsAppService {
     return clean.length >= 10 ? clean : null;
   }
 
+  enqueueSend(taskFn) {
+    const run = this.sendQueue.then(taskFn, taskFn);
+    this.sendQueue = run.catch(() => {});
+    return run;
+  }
+
   async sendMessage(rawPhone, text, options = {}) {
-    const result = await this._deliverMessage(rawPhone, text, options);
+    const result = await this.enqueueSend(() => this._deliverMessage(rawPhone, text, options));
     this.recordActivity({
       phone: this.formatPhoneNumber(rawPhone) || String(rawPhone || ''),
       text,
@@ -722,22 +842,39 @@ class WhatsAppService {
       return { success: false, error: 'WhatsApp is not connected (status: ' + this.connectionStatus + ')' };
     }
 
+    const meId = this.sock?.user?.id || this.sock?.authState?.creds?.me?.id;
+    if (!meId) {
+      return { success: false, error: 'WhatsApp session is still authenticating — retrying shortly' };
+    }
+
     try {
       const jid = `${formattedPhone}@s.whatsapp.net`;
 
-      // Verify the number is actually registered on WhatsApp so non-WhatsApp numbers trigger nominee fallback
-      try {
-        const waCheckPromise = this.sock.onWhatsApp(jid);
-        const waCheckTimeout = new Promise((resolve) => setTimeout(() => resolve(null), 5000));
-        const waCheck = await Promise.race([waCheckPromise, waCheckTimeout]);
-        if (Array.isArray(waCheck)) {
-          const entry = waCheck[0];
-          if (!entry || !entry.exists) {
-            return { success: false, error: `Number ${formattedPhone} is not registered on WhatsApp` };
-          }
+      // Verify the number is registered on WhatsApp (cached in memory to prevent USync query bursts)
+      const cached = this.waExistsCache.get(formattedPhone);
+      if (cached && cached.expiresAt > Date.now()) {
+        if (!cached.exists) {
+          return { success: false, error: `Number ${formattedPhone} is not registered on WhatsApp` };
         }
-      } catch (checkErr) {
-        // If onWhatsApp lookup fails transiently, continue to attempt sendMessage
+      } else {
+        try {
+          const waCheckPromise = this.sock.onWhatsApp(jid);
+          const waCheckTimeout = new Promise((resolve) => setTimeout(() => resolve(null), 5000));
+          const waCheck = await Promise.race([waCheckPromise, waCheckTimeout]);
+          if (Array.isArray(waCheck)) {
+            const entry = waCheck[0];
+            const exists = Boolean(entry && entry.exists);
+            this.waExistsCache.set(formattedPhone, {
+              exists,
+              expiresAt: Date.now() + (exists ? 6 * 60 * 60 * 1000 : 30 * 60 * 1000)
+            });
+            if (!exists) {
+              return { success: false, error: `Number ${formattedPhone} is not registered on WhatsApp` };
+            }
+          }
+        } catch (checkErr) {
+          // If onWhatsApp lookup fails transiently, continue to attempt sendMessage
+        }
       }
 
       const sendWithTimeout = (payload, ms = 15000) => {
@@ -824,9 +961,14 @@ class WhatsAppService {
     date,
     settlementAmount,
     discountAmount,
+    waiverPercentage,
+    existingSavingBalance,
     totalLoan
   }) {
     const formattedDate = date || new Date().toLocaleDateString('en-GB');
+    const waiverLabel = Number(waiverPercentage) > 0
+      ? `🎁 *Waiver / Rebate (${Number(waiverPercentage)}%):* ₹${Number(discountAmount).toLocaleString('en-IN')}`
+      : (Number(discountAmount) > 0 ? `🎁 *Discount / Rebate:* ₹${Number(discountAmount).toLocaleString('en-IN')}` : null);
     const lines = [
       `🎉 *SINDHUJA FINANCE - LOAN CLOSURE RECEIPT (NOC)*`,
       `━━━━━━━━━━━━━━━━━━━━`,
@@ -835,8 +977,9 @@ class WhatsAppService {
       centerName ? `📍 *Center:* ${centerName}` : null,
       `📅 *Closure Date:* ${formattedDate}`,
       totalLoan ? `💳 *Total Loan:* ₹${Number(totalLoan).toLocaleString('en-IN')}` : null,
-      Number(discountAmount) > 0 ? `🎁 *Discount / Rebate:* ₹${Number(discountAmount).toLocaleString('en-IN')}` : null,
-      `💵 *Settlement Amount Paid:* ₹${Number(settlementAmount || 0).toLocaleString('en-IN')}`,
+      waiverLabel,
+      `💵 *Settlement Amount Paid (EMI Only):* ₹${Number(settlementAmount || 0).toLocaleString('en-IN')}`,
+      Number(existingSavingBalance) > 0 ? `🏦 *Saving Passbook Balance:* ₹${Number(existingSavingBalance).toLocaleString('en-IN')} (Carry-forward / Refundable)` : null,
       `📊 *Remaining Balance:* ₹0 (Fully Closed)`,
       `━━━━━━━━━━━━━━━━━━━━`,
       `✅ *Your loan has been successfully foreclosed & closed (LOAN CLOSED).*`,

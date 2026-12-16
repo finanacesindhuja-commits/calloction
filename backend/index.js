@@ -184,7 +184,7 @@ app.get('/api/whatsapp/activity', (req, res) => {
 
 app.post('/api/whatsapp/backup', async (req, res) => {
   try {
-    const saved = await whatsappService.saveSessionToSupabase();
+    const saved = await whatsappService.saveSessionToSupabase({ updateBackup: true });
     res.json({
       success: Boolean(saved),
       ...whatsappService.getStatus()
@@ -194,9 +194,22 @@ app.post('/api/whatsapp/backup', async (req, res) => {
   }
 });
 
+app.post('/api/whatsapp/restore-cloud', async (req, res) => {
+  try {
+    const restored = await whatsappService.restoreFromCloud();
+    res.json({
+      success: Boolean(restored),
+      message: restored ? 'Restored WhatsApp session from Supabase Storage' : 'No saved session found in Supabase Storage',
+      ...whatsappService.getStatus()
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.post('/api/whatsapp/logout', async (req, res) => {
   try {
-    await whatsappService.resetAuth();
+    await whatsappService.resetAuth(true, { clearCloud: true });
     res.json({ success: true, message: 'WhatsApp session reset' });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -205,7 +218,7 @@ app.post('/api/whatsapp/logout', async (req, res) => {
 
 app.post('/api/whatsapp/restart', async (req, res) => {
   try {
-    await whatsappService.resetAuth();
+    await whatsappService.resetAuth(true, { clearCloud: true });
     res.json({ success: true, message: 'WhatsApp fresh pairing started' });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -678,13 +691,247 @@ async function syncScheduleSaving(schedule, totalCollectedOnSchedule, penalty = 
 }
 
 // ============================================================
+// FORECLOSURE SPLIT & AUDIT STORAGE HELPERS
+// Rule: Foreclosure settles EMI (+ penalty) ONLY — future uncollected
+// saving_amount is NEVER charged and NEVER credited as WEEKLY_SAVING.
+// ============================================================
+const FORECLOSURE_BUCKET = 'loan-foreclosures';
+const FORECLOSURE_STORAGE_PATH = 'records.json';
+
+const isScheduleSettledStatus = (status) =>
+  ['paid', 'received', 'verified', 'foreclosed'].includes(String(status || '').trim().toLowerCase());
+
+const toISTDateString = (isoOrDate) => {
+  if (!isoOrDate) return null;
+  const parsed = new Date(isoOrDate);
+  if (Number.isNaN(parsed.getTime())) {
+    return String(isoOrDate).split('T')[0].split(' ')[0] || null;
+  }
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(parsed);
+};
+
+const getForeclosureScheduleSplit = (schedule, loan = null) => {
+  const totalBill = Number(schedule?.amount) || 0;
+  const hasExplicitSaving = schedule?.saving_amount !== null && schedule?.saving_amount !== undefined && Number(schedule.saving_amount) > 0;
+  const hasExplicitEmi = schedule?.emi_amount !== null && schedule?.emi_amount !== undefined && Number(schedule.emi_amount) > 0;
+  const isLoanSaving = Boolean(loan?.is_saving_plan) ||
+    String(loan?.scheme_name || '').toLowerCase().includes('saving') ||
+    String(schedule?.plan_name || '').toLowerCase().includes('saving');
+
+  let savingAmount = hasExplicitSaving ? Number(schedule.saving_amount) : 0;
+  if (!hasExplicitSaving && !hasExplicitEmi && isLoanSaving && (Number(loan?.saving_per_week) || 0) > 0) {
+    savingAmount = Math.min(totalBill, Number(loan.saving_per_week) || 0);
+  }
+
+  const emiAmount = hasExplicitEmi
+    ? Number(schedule.emi_amount)
+    : Math.max(0, totalBill - savingAmount);
+
+  return { emiAmount, savingAmount, totalBill };
+};
+
+const calculateForeclosureBreakdown = (rawSchedules, loan = null) => {
+  let totalCollected = 0;
+  let remainingEMISum = 0;
+  let excludedSavingSum = 0;
+  let totalPenalty = 0;
+  const unpaidItems = [];
+
+  const schedules = (rawSchedules || []).map(s => {
+    const rawPenalty = getPenalty(s.scheduled_date, s.status);
+    const { emiAmount, savingAmount } = getForeclosureScheduleSplit(s, loan);
+    const collected = Number(s.collected_amount) || 0;
+    const isPaid = isScheduleSettledStatus(s.status);
+
+    totalCollected += collected;
+
+    // EMI (+ penalty) first; any remaining collected covers prior partial saving,
+    // and uncollected future saving_amount is NEVER charged on foreclosure.
+    const emiPlusPenaltyTarget = emiAmount + rawPenalty;
+    const emiAndPenaltyCollected = Math.min(collected, emiPlusPenaltyTarget);
+    const emiAndPenaltyDue = isPaid ? 0 : Math.max(0, emiPlusPenaltyTarget - emiAndPenaltyCollected);
+    const priorEmiCollected = Math.min(emiAmount, collected);
+    const remEMI = isPaid ? 0 : Math.max(0, emiAmount - priorEmiCollected);
+    const penaltyDue = isPaid ? 0 : Math.max(0, emiAndPenaltyDue - remEMI);
+    const priorSavingCollected = Math.max(0, Math.min(savingAmount, collected - emiPlusPenaltyTarget));
+    const remSavingExcluded = isPaid ? 0 : Math.max(0, savingAmount - priorSavingCollected);
+
+    if (!isPaid) {
+      remainingEMISum += remEMI;
+      excludedSavingSum += remSavingExcluded;
+      totalPenalty += penaltyDue;
+      unpaidItems.push({
+        schedule: s,
+        alreadyCollected: collected,
+        priorEmiCollected,
+        priorSavingCollected,
+        remEMI,
+        penalty: penaltyDue,
+        weight: emiAndPenaltyDue
+      });
+    }
+
+    return {
+      ...s,
+      emi_amount: emiAmount,
+      saving_amount: savingAmount,
+      penalty: penaltyDue,
+      fullAmount: emiAmount + penaltyDue,
+      collected,
+      remEMI,
+      remSavingExcluded,
+      due: emiAndPenaltyDue
+    };
+  });
+
+  const totalWeeks = schedules.length;
+  const paidWeeks = totalWeeks - unpaidItems.length;
+  const pendingWeeks = unpaidItems.length;
+  const grossSettlementAmount = remainingEMISum + totalPenalty;
+
+  return {
+    schedules,
+    unpaidItems,
+    summary: {
+      totalWeeks,
+      paidWeeks,
+      pendingWeeks,
+      totalCollected,
+      remainingEMISum,
+      excludedSavingSum,
+      totalPenalty,
+      grossSettlementAmount
+    }
+  };
+};
+
+const isMissingTableError = (error) => {
+  if (!error) return false;
+  const code = String(error.code || '');
+  const msg = String(error.message || '').toLowerCase();
+  return code === '42P01' || code === 'PGRST205' || msg.includes('loan_foreclosures') || msg.includes('does not exist') || msg.includes('could not find the table');
+};
+
+async function ensureForeclosureBucket() {
+  try {
+    const { data: buckets, error } = await supabase.storage.listBuckets();
+    if (!error && !buckets?.some(b => b.name === FORECLOSURE_BUCKET)) {
+      await supabase.storage.createBucket(FORECLOSURE_BUCKET, { public: false });
+    }
+    return true;
+  } catch (err) {
+    console.warn('[Foreclosure] Storage bucket check warning:', err.message);
+    return false;
+  }
+}
+
+async function readStorageForeclosures() {
+  try {
+    await ensureForeclosureBucket();
+    const { data, error } = await supabase.storage
+      .from(FORECLOSURE_BUCKET)
+      .download(FORECLOSURE_STORAGE_PATH);
+    if (data && !error) {
+      const text = Buffer.from(await data.arrayBuffer()).toString('utf8');
+      const parsed = JSON.parse(text);
+      return Array.isArray(parsed) ? parsed : [];
+    }
+  } catch (_) {}
+  return [];
+}
+
+async function writeStorageForeclosures(records) {
+  try {
+    await ensureForeclosureBucket();
+    const body = Buffer.from(JSON.stringify(records, null, 2), 'utf8');
+    const { error } = await supabase.storage
+      .from(FORECLOSURE_BUCKET)
+      .upload(FORECLOSURE_STORAGE_PATH, body, {
+        contentType: 'application/json',
+        upsert: true
+      });
+    if (error) {
+      console.warn('[Foreclosure] Storage write warning:', error.message);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.warn('[Foreclosure] Storage write error:', err.message);
+    return false;
+  }
+}
+
+async function saveForeclosureRecord(record) {
+  // Always persist in Supabase Storage so zero data is lost even before SQL migration
+  const existingList = await readStorageForeclosures();
+  const idx = existingList.findIndex(r => Number(r.loan_id) === Number(record.loan_id));
+  if (idx >= 0) {
+    existingList[idx] = { ...existingList[idx], ...record };
+  } else {
+    existingList.unshift(record);
+  }
+  existingList.sort((a, b) => new Date(b.foreclosed_at || b.created_at || 0) - new Date(a.foreclosed_at || a.created_at || 0));
+  const storageSaved = await writeStorageForeclosures(existingList);
+
+  let tableSaved = false;
+  let dbRecord = null;
+  try {
+    const { data, error } = await supabase
+      .from('loan_foreclosures')
+      .upsert([record], { onConflict: 'loan_id' })
+      .select()
+      .single();
+    if (!error && data) {
+      tableSaved = true;
+      dbRecord = data;
+    } else if (error && !isMissingTableError(error)) {
+      console.error('[Foreclosure] Table upsert warning:', error.message);
+    }
+  } catch (err) {
+    console.warn('[Foreclosure] Table save skipped:', err.message);
+  }
+
+  return { tableSaved, storageSaved, record: dbRecord || record };
+}
+
+async function listForeclosureRecords() {
+  const storageRecords = await readStorageForeclosures();
+  try {
+    const { data: tableRecords, error } = await supabase
+      .from('loan_foreclosures')
+      .select('*')
+      .order('foreclosed_at', { ascending: false });
+
+    if (!error && Array.isArray(tableRecords)) {
+      // Auto-backfill any Storage records missing from SQL table (e.g. created before migration)
+      const existingLoanIds = new Set(tableRecords.map(r => Number(r.loan_id)));
+      const missingInTable = storageRecords.filter(r => !existingLoanIds.has(Number(r.loan_id)));
+      if (missingInTable.length > 0) {
+        const { data: synced, error: syncErr } = await supabase
+          .from('loan_foreclosures')
+          .upsert(missingInTable, { onConflict: 'loan_id' })
+          .select();
+        if (!syncErr && Array.isArray(synced)) {
+          return [...tableRecords, ...synced].sort(
+            (a, b) => new Date(b.foreclosed_at || b.created_at || 0) - new Date(a.foreclosed_at || a.created_at || 0)
+          );
+        }
+      }
+      return tableRecords;
+    }
+  } catch (_) {}
+
+  return storageRecords;
+}
+
+// ============================================================
 // AUTO-HEAL: Silently fix null loan_ids + wrong amounts for a center
-// Preserves Saving Plan amounts (emi_amount + saving_amount) untouched!
+// Preserves Saving Plan amounts (emi_amount + saving_amount) & foreclosed loans untouched!
 // ============================================================
 async function healCenterSchedules(centerId) {
   const { data: loans } = await supabase
     .from('loans')
-    .select('id, member_name, amount_sanctioned, member_id, is_saving_plan, saving_per_week, scheme_name')
+    .select('id, member_name, amount_sanctioned, member_id, status, is_saving_plan, saving_per_week, scheme_name')
     .eq('center_id', centerId);
   if (!loans || loans.length === 0) return 0;
 
@@ -712,14 +959,17 @@ async function healCenterSchedules(centerId) {
       }
     }
 
-    // Protect Saving Plan loans from being overwritten with non-saving EMI table
+    // Protect Closed/Foreclosed loans and Saving Plan loans from being overwritten with non-saving EMI table
     if (loan) {
+      const loanStatusUpper = String(loan.status || '').trim().toUpperCase();
+      const isClosedOrForeclosed = ['CLOSED', 'FORECLOSED', 'SETTLED'].includes(loanStatusUpper) ||
+        String(s.plan_name || '').toUpperCase().includes('FORECLOSED');
       const isSaving = Boolean(loan.is_saving_plan) ||
         String(loan.scheme_name || '').toLowerCase().includes('saving') ||
         String(s.plan_name || '').toLowerCase().includes('saving') ||
         (Number(s.saving_amount) || 0) > 0 ||
         (Number(s.emi_amount) || 0) > 0;
-      if (!isSaving) {
+      if (!isClosedOrForeclosed && !isSaving) {
         const correctAmount = getEMIAmount(loan.amount_sanctioned, s.week_number);
         if (correctAmount !== null && s.amount !== correctAmount) {
           updates.amount = correctAmount;
@@ -770,19 +1020,28 @@ app.get('/api/stats', cacheMiddleware(15), async (req, res) => {
         }
       }
 
-      // 1. Current Target Collection (Dues up to today)
-      let schQuery = supabase
-        .from('collection_schedules')
-        .select('id, amount, emi_amount, saving_amount, status, collected_amount, loan_id, member_id, scheduled_date, approved_at, center_id')
-        .order('scheduled_date', { ascending: true });
+      // 1. Current Target Collection (Dues up to today — paginated to avoid Supabase 1,000-row cap)
+      const allSchedules = [];
+      const pageSize = 1000;
+      let from = 0;
+      while (true) {
+        let schQuery = supabase
+          .from('collection_schedules')
+          .select('id, amount, emi_amount, saving_amount, plan_name, status, collected_amount, loan_id, member_id, scheduled_date, approved_at, center_id')
+          .order('scheduled_date', { ascending: true })
+          .range(from, from + pageSize - 1);
 
-      if (allowedCenterIds) {
-        schQuery = schQuery.in('center_id', allowedCenterIds);
+        if (allowedCenterIds) {
+          schQuery = schQuery.in('center_id', allowedCenterIds);
+        }
+
+        const { data: page, error: schError } = await schQuery;
+        if (schError) throw schError;
+        if (!page || page.length === 0) break;
+        allSchedules.push(...page);
+        if (page.length < pageSize) break;
+        from += pageSize;
       }
-
-      const { data: allSchedules, error: schError } = await schQuery;
-
-      if (schError) throw schError;
 
       let targetToday = 0; // Remaining total due as of RIGHT NOW
       let strictlyCollectedToday = 0; // Cash physically collected today
@@ -796,6 +1055,9 @@ app.get('/api/stats', cacheMiddleware(15), async (req, res) => {
       let centerTargets = {};
 
       (allSchedules || []).forEach(s => {
+        const approvedDate = toISTDateString(s.approved_at);
+        const isForeclosedRow = String(s.plan_name || '').toUpperCase().startsWith('FORECLOSED');
+
         if (s.scheduled_date <= today) {
           const penalty = getPenalty(s.scheduled_date, s.status);
           const fullAmount = (Number(s.amount) || 0) + penalty;
@@ -803,7 +1065,7 @@ app.get('/api/stats', cacheMiddleware(15), async (req, res) => {
           const due = fullAmount - collected;
           
           // 1. Calculate remaining target currently
-          if (s.status !== 'Paid') {
+          if (!isScheduleSettledStatus(s.status)) {
             const dueAmount = due > 0 ? due : 0;
             targetToday += dueAmount;
             
@@ -814,16 +1076,21 @@ app.get('/api/stats', cacheMiddleware(15), async (req, res) => {
           }
 
           // 2. Calculate Efficiency strictly for TODAY's efforts
-          const approvedDate = s.approved_at ? s.approved_at.split('T')[0] : null;
-          
           if (approvedDate === today) {
             // If a payment was made TODAY, the target this morning included what they just paid
             strictlyCollectedToday += collected;
             startOfDayTarget += (due > 0 ? due : 0) + collected;
             if (s.id) todayScheduleIds.push(s.id);
-          } else if (s.status !== 'Paid') {
+          } else if (!isScheduleSettledStatus(s.status)) {
             // If no payment was made today, whatever is due right now was also due this morning
             startOfDayTarget += due > 0 ? due : 0;
+          }
+        } else if (isForeclosedRow && approvedDate === today) {
+          // Include future-dated schedules that were settled today via foreclosure (EMI-only cash collected)
+          const collected = Number(s.collected_amount) || 0;
+          if (collected > 0) {
+            strictlyCollectedToday += collected;
+            startOfDayTarget += collected;
           }
         }
       });
@@ -1480,7 +1747,7 @@ app.get('/api/foreclosure/loans', async (req, res) => {
 
     let query = supabase
       .from('loans')
-      .select('id, member_id, member_name, mobile_no, nominee_mobile, amount_sanctioned, center_id, status, member_photo_url, created_at, centers(name, staff_id), members(id, member_no)')
+      .select('id, member_id, member_name, mobile_no, nominee_mobile, amount_sanctioned, center_id, status, member_photo_url, is_saving_plan, saving_per_week, total_saving, scheme_name, created_at, centers(name, staff_id), members(id, member_no)')
       .in('status', ['DISBURSED', 'ACTIVE', 'CREDITED', 'SANCTIONED', 'ARCHIVED']);
 
     // If searching by keyword, don't restrict to centerId or staffId so member can be tracked anywhere
@@ -1526,7 +1793,7 @@ app.get('/api/foreclosure/loans', async (req, res) => {
   }
 });
 
-// 2. Get Loan Full Foreclosure Breakdown
+// 2. Get Loan Full Foreclosure Breakdown (EMI ONLY — excludes uncollected future savings)
 app.get('/api/loans/:loanId/foreclosure-details', async (req, res) => {
   try {
     const { loanId } = req.params;
@@ -1551,38 +1818,7 @@ app.get('/api/loans/:loanId/foreclosure-details', async (req, res) => {
 
     if (schErr) throw schErr;
 
-    const schedules = (rawSchedules || []).map(s => {
-      const penalty = getPenalty(s.scheduled_date, s.status);
-      const fullAmount = Number(s.amount) + penalty;
-      const collected = Number(s.collected_amount) || 0;
-      const due = fullAmount - collected;
-      return {
-        ...s,
-        penalty,
-        fullAmount,
-        collected,
-        due: Math.max(0, due)
-      };
-    });
-
-    const totalWeeks = schedules.length;
-    const paidWeeks = schedules.filter(s => ['Paid', 'Received', 'Verified'].includes(s.status)).length;
-    const pendingWeeks = totalWeeks - paidWeeks;
-
-    let totalCollected = 0;
-    let remainingEMISum = 0;
-    let totalPenalty = 0;
-
-    schedules.forEach(s => {
-      totalCollected += Number(s.collected_amount) || 0;
-      if (!['Paid', 'Received', 'Verified'].includes(s.status)) {
-        const remEMI = Math.max(0, Number(s.amount) - (Number(s.collected_amount) || 0));
-        remainingEMISum += remEMI;
-        totalPenalty += Number(s.penalty) || 0;
-      }
-    });
-
-    const grossSettlementAmount = remainingEMISum + totalPenalty;
+    const { schedules, summary } = calculateForeclosureBreakdown(rawSchedules, loan);
 
     // Fetch member's carry-forward saving balance across all their loans
     let availableSavingBalance = 0;
@@ -1617,13 +1853,7 @@ app.get('/api/loans/:loanId/foreclosure-details', async (req, res) => {
       loan,
       schedules,
       summary: {
-        totalWeeks,
-        paidWeeks,
-        pendingWeeks,
-        totalCollected,
-        remainingEMISum,
-        totalPenalty,
-        grossSettlementAmount,
+        ...summary,
         availableSavingBalance
       }
     });
@@ -1632,15 +1862,24 @@ app.get('/api/loans/:loanId/foreclosure-details', async (req, res) => {
   }
 });
 
-// 3. Process Full Foreclosure Settlement
+// 3. Process Full Foreclosure Settlement (EMI ONLY, saves Waiver % & full Manager audit record)
 app.post('/api/loans/:loanId/foreclose', async (req, res) => {
   try {
     const { loanId } = req.params;
-    const { settlementAmount, discountAmount, paymentMode, remarks, approvedBy } = req.body;
+    const {
+      settlementAmount,
+      discountAmount,
+      waiverPercentage,
+      paymentMode,
+      remarks,
+      approvedBy,
+      staffId,
+      staffName
+    } = req.body;
 
     const { data: loan, error: loanErr } = await supabase
       .from('loans')
-      .select('id, member_name, mobile_no, nominee_mobile, amount_sanctioned, center_id, centers(name), members(member_no)')
+      .select('id, member_id, member_name, mobile_no, nominee_mobile, amount_sanctioned, center_id, status, is_saving_plan, saving_per_week, scheme_name, total_saving, staff_id, staff_name, centers(name), members(member_no)')
       .eq('id', loanId)
       .single();
 
@@ -1648,44 +1887,183 @@ app.post('/api/loans/:loanId/foreclose', async (req, res) => {
       return res.status(404).json({ error: 'Loan not found' });
     }
 
-    // Fetch all unpaid schedules for this loan
-    const { data: unpaidSchedules, error: schErr } = await supabase
-      .from('collection_schedules')
-      .select('id, amount, collected_amount, status')
-      .eq('loan_id', loanId)
-      .not('status', 'in', '("Paid","Received","Verified")');
-
-    if (schErr) throw schErr;
-
-    const scheduleIds = (unpaidSchedules || []).map(s => s.id);
-
-    // Mark all schedules as 'Paid' in full
-    if (scheduleIds.length > 0) {
-      await Promise.all(
-        unpaidSchedules.map(s => 
-          supabase
-            .from('collection_schedules')
-            .update({
-              status: 'Paid',
-              collected_amount: s.amount,
-              approved_at: new Date().toISOString()
-            })
-            .eq('id', s.id)
-        )
-      );
+    if (String(loan.status || '').trim().toUpperCase() === 'CLOSED') {
+      return res.status(400).json({ error: 'Loan is already closed!' });
     }
 
-    // Update Loan to 'CLOSED'
+    // Fetch all schedules for week counts & unpaid breakdown
+    const { data: allSchedules, error: allSchErr } = await supabase
+      .from('collection_schedules')
+      .select('id, week_number, amount, emi_amount, saving_amount, collected_amount, scheduled_date, status, plan_name')
+      .eq('loan_id', loanId)
+      .order('week_number', { ascending: true })
+      .order('scheduled_date', { ascending: true });
+
+    if (allSchErr) throw allSchErr;
+
+    const { unpaidItems: unpaidBreakdown, summary } = calculateForeclosureBreakdown(allSchedules, loan);
+    const {
+      totalWeeks,
+      paidWeeks: paidWeeksBefore,
+      remainingEMISum,
+      excludedSavingSum,
+      totalPenalty,
+      grossSettlementAmount
+    } = summary;
+
+    let actualDiscount = 0;
+    if (discountAmount !== undefined && discountAmount !== null && discountAmount !== '') {
+      actualDiscount = Math.min(grossSettlementAmount, Math.max(0, Math.round(Number(discountAmount) || 0)));
+    } else if (waiverPercentage !== undefined && waiverPercentage !== null && waiverPercentage !== '') {
+      const pctInput = Math.min(100, Math.max(0, Number(waiverPercentage) || 0));
+      actualDiscount = Math.round((grossSettlementAmount * pctInput) / 100);
+    } else if (settlementAmount !== undefined && settlementAmount !== null) {
+      const netInput = Math.min(grossSettlementAmount, Math.max(0, Math.round(Number(settlementAmount) || 0)));
+      actualDiscount = Math.max(0, grossSettlementAmount - netInput);
+    }
+
+    const actualNetPaid = Math.max(0, grossSettlementAmount - actualDiscount);
+    let effectiveWaiverPct = 0;
+    if (grossSettlementAmount > 0 && actualDiscount > 0) {
+      const rawPct = Number(((actualDiscount / grossSettlementAmount) * 100).toFixed(2));
+      const reqPct = waiverPercentage !== undefined && waiverPercentage !== null && waiverPercentage !== ''
+        ? Math.min(100, Math.max(0, Number(waiverPercentage) || 0))
+        : null;
+      // Preserve clean user-selected integer/decimal % when discount matches its rounded rupee value
+      effectiveWaiverPct = (reqPct !== null && Math.round((grossSettlementAmount * reqPct) / 100) === actualDiscount)
+        ? Number(reqPct.toFixed(2))
+        : rawPct;
+    }
+
+    // Atomically lock loan status to 'CLOSED' first to prevent concurrent double-foreclosure
     const { data: closedLoan, error: closeErr } = await supabase
       .from('loans')
-      .update({
-        status: 'CLOSED'
-      })
+      .update({ status: 'CLOSED' })
       .eq('id', loanId)
+      .neq('status', 'CLOSED')
       .select('id, member_name, member_id, center_id')
-      .single();
+      .maybeSingle();
 
     if (closeErr) throw closeErr;
+    if (!closedLoan) {
+      return res.status(409).json({ error: 'Loan was already closed by another request!' });
+    }
+
+    const foreclosedAt = new Date().toISOString();
+    const scheduleTag = effectiveWaiverPct > 0
+      ? `FORECLOSED (${effectiveWaiverPct}% Waiver)`
+      : 'FORECLOSED';
+
+    const unpaidSchedules = unpaidBreakdown.map(item => item.schedule);
+    const scheduleIds = unpaidSchedules.map(s => s.id);
+
+    // Distribute ONLY actualNetPaid (EMI-only after waiver) across unpaid schedules & exclude future savings
+    try {
+      if (unpaidBreakdown.length > 0) {
+        const totalWeight = unpaidBreakdown.reduce((sum, item) => sum + item.weight, 0);
+        let allocated = 0;
+
+        const scheduleUpdates = unpaidBreakdown.map((item, idx) => {
+          let share = 0;
+          if (totalWeight > 0) {
+            if (idx === unpaidBreakdown.length - 1) {
+              share = Math.max(0, actualNetPaid - allocated);
+            } else {
+              share = Math.floor((actualNetPaid * item.weight) / totalWeight);
+              allocated += share;
+            }
+          }
+          return {
+            id: item.schedule.id,
+            collected_amount: item.alreadyCollected + share,
+            emi_amount: item.priorEmiCollected + share,
+            saving_amount: item.priorSavingCollected,
+            plan_name: scheduleTag,
+            status: 'Paid',
+            approved_at: foreclosedAt
+          };
+        });
+
+        const updateResults = await Promise.all(
+          scheduleUpdates.map(u =>
+            supabase
+              .from('collection_schedules')
+              .update({
+                status: u.status,
+                collected_amount: u.collected_amount,
+                emi_amount: u.emi_amount,
+                saving_amount: u.saving_amount,
+                plan_name: u.plan_name,
+                approved_at: u.approved_at
+              })
+              .eq('id', u.id)
+          )
+        );
+        const firstErr = updateResults.find(r => r.error)?.error;
+        if (firstErr) throw firstErr;
+      }
+    } catch (schUpdErr) {
+      // Roll back loan status if schedule update failed
+      await supabase.from('loans').update({ status: loan.status }).eq('id', loanId);
+      throw schUpdErr;
+    }
+
+    // Fetch existing carry-forward saving balance (passbook balance stays safe for member)
+    let existingSavingBalance = Number(loan.total_saving) || 0;
+    try {
+      const mKey = loan.member_id || null;
+      const { data: savRows } = mKey
+        ? await supabase.from('member_savings').select('transaction_type, amount').eq('member_id', mKey)
+        : await supabase.from('member_savings').select('transaction_type, amount').eq('loan_id', loanId);
+      if (Array.isArray(savRows)) {
+        let sIn = 0;
+        let sOut = 0;
+        savRows.forEach(r => {
+          if (r.transaction_type === 'WEEKLY_SAVING') sIn += Number(r.amount) || 0;
+          else if (r.transaction_type === 'WITHDRAWAL') sOut += Number(r.amount) || 0;
+        });
+        existingSavingBalance = Math.max(0, sIn - sOut);
+      }
+    } catch (_) {}
+
+    // Persist complete Foreclosure Audit Record for Manager Control (SQL table + Storage backup)
+    const auditRecord = {
+      loan_id: Number(loan.id),
+      member_id: loan.member_id || null,
+      member_no: loan.members?.member_no || '',
+      member_name: loan.member_name,
+      center_id: loan.center_id || null,
+      center_name: loan.centers?.name || '',
+      amount_sanctioned: Number(loan.amount_sanctioned) || 0,
+      scheme_name: loan.scheme_name || '',
+      is_saving_plan: Boolean(loan.is_saving_plan),
+      total_weeks: (allSchedules || []).length,
+      paid_weeks_before: paidWeeksBefore,
+      foreclosed_weeks_count: unpaidSchedules.length,
+      foreclosed_week_numbers: unpaidSchedules.map(s => s.week_number).filter(w => w !== null && w !== undefined),
+      remaining_emi_gross: remainingEMISum,
+      excluded_saving_amount: excludedSavingSum,
+      late_penalty_amount: totalPenalty,
+      gross_settlement_amount: grossSettlementAmount,
+      waiver_percentage: effectiveWaiverPct,
+      waiver_amount: actualDiscount,
+      net_settlement_paid: actualNetPaid,
+      existing_saving_balance: existingSavingBalance,
+      payment_mode: paymentMode || 'Cash',
+      remarks: remarks ? String(remarks).trim() : '',
+      foreclosed_by_staff_id: staffId || approvedBy || loan.staff_id || '',
+      foreclosed_by_name: staffName || loan.staff_name || 'Collection RO',
+      foreclosed_at: foreclosedAt,
+      manager_status: 'PENDING_VERIFICATION',
+      verified_by: null,
+      verified_by_name: null,
+      verified_at: null,
+      manager_remarks: null,
+      created_at: foreclosedAt
+    };
+
+    const savedAudit = await saveForeclosureRecord(auditRecord);
+    cache.flushAll();
 
     // Google Sheets Sync: Remove any pending rows for these schedules (Async background)
     if (scheduleIds.length > 0) {
@@ -1705,8 +2083,10 @@ app.post('/api/loans/:loanId/foreclose', async (req, res) => {
             memberNo: loan.members?.member_no || '',
             centerName: loan.centers?.name || '',
             date: new Date().toLocaleDateString('en-GB'),
-            settlementAmount: settlementAmount || 0,
-            discountAmount: discountAmount || 0,
+            settlementAmount: actualNetPaid,
+            discountAmount: actualDiscount,
+            waiverPercentage: effectiveWaiverPct,
+            existingSavingBalance,
             totalLoan: loan.amount_sanctioned
           });
 
@@ -1729,9 +2109,128 @@ app.post('/api/loans/:loanId/foreclose', async (req, res) => {
         member_name: loan.member_name,
         member_id: loan.member_id,
         center_id: loan.center_id
-      }
+      },
+      foreclosureRecord: savedAudit.record
     });
 
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 4. Manager Control / Audit Endpoints: List All Force Closures with Waiver % & Details
+app.get('/api/foreclosures', async (req, res) => {
+  try {
+    const { status, search, date } = req.query;
+    let records = await listForeclosureRecords();
+
+    if (status && status.toUpperCase() !== 'ALL') {
+      const targetSt = status.trim().toUpperCase();
+      records = records.filter(r => String(r.manager_status || 'PENDING_VERIFICATION').toUpperCase() === targetSt);
+    }
+
+    if (date && date.trim()) {
+      const targetDate = date.trim();
+      records = records.filter(r => {
+        if (!r.foreclosed_at) return false;
+        const istDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date(r.foreclosed_at));
+        return istDate === targetDate;
+      });
+    }
+
+    if (search && search.trim()) {
+      const q = search.trim().toLowerCase();
+      const cleanQ = q.replace(/[\s-]/g, '');
+      records = records.filter(r => {
+        const memNo = String(r.member_no || '').toLowerCase();
+        const cleanMemNo = memNo.replace(/[\s-]/g, '');
+        return (
+          String(r.member_name || '').toLowerCase().includes(q) ||
+          memNo.includes(q) ||
+          cleanMemNo.includes(cleanQ) ||
+          String(r.center_name || '').toLowerCase().includes(q) ||
+          String(r.loan_id || '').includes(q) ||
+          String(r.member_id || '').includes(q)
+        );
+      });
+    }
+
+    const totalCount = records.length;
+    const totalGrossEMI = records.reduce((s, r) => s + (Number(r.remaining_emi_gross) || 0), 0);
+    const totalExcludedSavings = records.reduce((s, r) => s + (Number(r.excluded_saving_amount) || 0), 0);
+    const totalWaiverAmount = records.reduce((s, r) => s + (Number(r.waiver_amount) || 0), 0);
+    const totalNetCollected = records.reduce((s, r) => s + (Number(r.net_settlement_paid) || 0), 0);
+    const avgWaiverPct = totalCount > 0
+      ? Number((records.reduce((s, r) => s + (Number(r.waiver_percentage) || 0), 0) / totalCount).toFixed(2))
+      : 0;
+
+    res.json({
+      records,
+      summary: {
+        totalCount,
+        pendingCount: records.filter(r => String(r.manager_status || 'PENDING_VERIFICATION').toUpperCase() === 'PENDING_VERIFICATION').length,
+        verifiedCount: records.filter(r => String(r.manager_status || '').toUpperCase() === 'VERIFIED').length,
+        totalGrossEMI,
+        totalExcludedSavings,
+        totalWaiverAmount,
+        totalNetCollected,
+        avgWaiverPct
+      }
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 5. Get Single Loan Foreclosure Audit Detail
+app.get('/api/foreclosures/loan/:loanId', async (req, res) => {
+  try {
+    const loanId = Number(req.params.loanId);
+    const records = await listForeclosureRecords();
+    const record = records.find(r => Number(r.loan_id) === loanId);
+    if (!record) return res.status(404).json({ error: 'Foreclosure record not found' });
+    res.json(record);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 6. Manager Control Verify / Approve Foreclosure
+app.post('/api/foreclosures/:loanId/verify', async (req, res) => {
+  try {
+    const loanId = Number(req.params.loanId);
+    const { verifiedBy, verifiedByName, managerRemarks } = req.body || {};
+
+    const records = await listForeclosureRecords();
+    const existing = records.find(r => Number(r.loan_id) === loanId);
+    if (!existing) {
+      return res.status(404).json({ error: 'Foreclosure record not found' });
+    }
+
+    const verifiedAt = new Date().toISOString();
+    const updatedRecord = {
+      ...existing,
+      manager_status: 'VERIFIED',
+      verified_by: verifiedBy || 'MANAGER',
+      verified_by_name: verifiedByName || verifiedBy || 'Manager',
+      verified_at: verifiedAt,
+      manager_remarks: managerRemarks ? String(managerRemarks).trim() : (existing.manager_remarks || null)
+    };
+
+    const saved = await saveForeclosureRecord(updatedRecord);
+
+    // Mark foreclosed schedules as 'Received' by manager so daily collection queue clears cleanly
+    await supabase
+      .from('collection_schedules')
+      .update({
+        status: 'Received',
+        approved_by: verifiedBy || 'MANAGER'
+      })
+      .eq('loan_id', loanId)
+      .eq('status', 'Paid');
+
+    cache.flushAll();
+    res.json({ success: true, record: saved.record });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

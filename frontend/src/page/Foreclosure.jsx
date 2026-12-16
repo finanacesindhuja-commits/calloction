@@ -9,6 +9,7 @@ import SuccessCelebrationModal from '../components/SuccessCelebrationModal';
 
 export default function Foreclosure() {
   const staffId = localStorage.getItem('staffId');
+  const staffName = localStorage.getItem('name') || staffId || 'Collection RO';
   const [searchTerm, setSearchTerm] = useState('');
   const [loans, setLoans] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -21,6 +22,7 @@ export default function Foreclosure() {
 
   // Settlement Form State
   const [discountAmount, setDiscountAmount] = useState(0);
+  const [waiverPercentage, setWaiverPercentage] = useState('');
   const [paymentMode, setPaymentMode] = useState('Cash');
   const [remarks, setRemarks] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -80,6 +82,7 @@ export default function Foreclosure() {
   const handleSelectLoan = async (loan) => {
     setSelectedLoan(loan);
     setDiscountAmount(0);
+    setWaiverPercentage('');
     setPaymentMode('Cash');
     setRemarks('');
     setActiveModalTab('foreclose');
@@ -107,12 +110,49 @@ export default function Foreclosure() {
     setSelectedLoan(null);
     setLoanDetails(null);
     setDiscountAmount(0);
+    setWaiverPercentage('');
   };
 
-  // Calculations
+  // Calculations (EMI + Penalty ONLY — future savings already excluded by backend)
   const grossAmount = loanDetails?.summary?.grossSettlementAmount || 0;
+  const excludedSavingSum = loanDetails?.summary?.excludedSavingSum || 0;
   const discountNum = Math.max(0, Number(discountAmount) || 0);
   const netSettlementPayable = Math.max(0, grossAmount - discountNum);
+  const effectiveWaiverPct = grossAmount > 0 && discountNum > 0
+    ? (waiverPercentage !== '' && Math.round((grossAmount * Number(waiverPercentage || 0)) / 100) === discountNum
+        ? Number(Number(waiverPercentage).toFixed(2))
+        : Number(((discountNum / grossAmount) * 100).toFixed(2)))
+    : 0;
+
+  const handleDiscountAmountChange = (val) => {
+    setDiscountAmount(val);
+    const num = Math.max(0, Number(val) || 0);
+    if (grossAmount > 0 && num > 0) {
+      setWaiverPercentage(String(Number(((num / grossAmount) * 100).toFixed(2))));
+    } else {
+      setWaiverPercentage('');
+    }
+  };
+
+  const handleWaiverPercentChange = (val) => {
+    if (val === '') {
+      setWaiverPercentage('');
+      setDiscountAmount(0);
+      return;
+    }
+    const clampedPct = Math.min(100, Math.max(0, Number(val) || 0));
+    setWaiverPercentage(val);
+    setDiscountAmount(Math.round((grossAmount * clampedPct) / 100));
+  };
+
+  const handlePresetWaiver = (pct, customVal = null) => {
+    if (customVal !== null) {
+      handleDiscountAmountChange(customVal);
+      return;
+    }
+    setWaiverPercentage(pct > 0 ? String(pct) : '');
+    setDiscountAmount(Math.round((grossAmount * pct) / 100));
+  };
 
   const handleConfirmForeclosure = async () => {
     if (!selectedLoan || !loanDetails) return;
@@ -130,8 +170,11 @@ export default function Foreclosure() {
         body: JSON.stringify({
           settlementAmount: netSettlementPayable,
           discountAmount: discountNum,
+          waiverPercentage: effectiveWaiverPct,
           paymentMode,
-          remarks
+          remarks,
+          staffId,
+          staffName
         })
       });
 
@@ -244,6 +287,11 @@ export default function Foreclosure() {
                       <span className="px-1.5 py-0.5 rounded bg-white/5 text-slate-300 text-[10px] font-mono font-semibold">
                         {loan.members?.member_no || 'N/A'}
                       </span>
+                      {(loan.is_saving_plan || String(loan.scheme_name || '').toLowerCase().includes('saving')) && (
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 text-[9px] font-black uppercase">
+                          Saving Plan
+                        </span>
+                      )}
                     </div>
                     <h3 className="font-bold text-white text-base truncate group-hover:text-blue-400 transition-colors uppercase">
                       {loan.member_name}
@@ -404,7 +452,7 @@ export default function Foreclosure() {
                       </p>
                       <div className="space-y-2 max-h-72 overflow-y-auto pr-1 scrollbar-thin">
                         {(loanDetails.schedules || []).map(sch => {
-                          const isPaid = ['Paid', 'Received', 'Verified'].includes(sch.status);
+                          const isPaid = ['paid', 'received', 'verified', 'foreclosed'].includes(String(sch.status || '').trim().toLowerCase());
                           return (
                             <div
                               key={sch.id}
@@ -438,7 +486,12 @@ export default function Foreclosure() {
                                     </span>
                                   </div>
                                   <p className="text-[10px] text-slate-400 mt-0.5">
-                                    Amount: ₹{Number(sch.amount).toLocaleString()}
+                                    EMI: ₹{Number(sch.emi_amount || sch.amount).toLocaleString()}
+                                    {Number(sch.remSavingExcluded || 0) > 0 && (
+                                      <span className="text-sky-400 font-bold ml-1.5">
+                                        • Saving ₹{Number(sch.remSavingExcluded).toLocaleString()} Excluded
+                                      </span>
+                                    )}
                                     {Number(sch.collected || 0) > 0 && (
                                       <span className="text-emerald-400 font-bold ml-1.5">
                                         • Collected: ₹{Number(sch.collected).toLocaleString()}
@@ -454,7 +507,7 @@ export default function Foreclosure() {
                               </div>
 
                               <span className="font-mono text-xs font-bold text-slate-300">
-                                {isPaid ? '₹' + Number(sch.collected || sch.amount).toLocaleString() : 'Due ₹' + Number(sch.due || sch.amount).toLocaleString()}
+                                {isPaid ? '₹' + Number(sch.collected || sch.amount).toLocaleString() : 'EMI ₹' + Number(sch.due ?? sch.emi_amount ?? sch.amount).toLocaleString()}
                               </span>
                             </div>
                           );
@@ -494,7 +547,8 @@ export default function Foreclosure() {
                   {/* Week Pills */}
                   <div className="flex flex-wrap gap-1.5">
                     {loanDetails.schedules.map(s => {
-                      const isPaid = ['Paid', 'Received', 'Verified'].includes(s.status);
+                      const isPaid = ['paid', 'received', 'verified', 'foreclosed'].includes(String(s.status || '').trim().toLowerCase());
+                      const emiDueVal = s.remEMI !== undefined ? s.remEMI : (Number(s.emi_amount) > 0 ? Number(s.emi_amount) : Number(s.amount));
                       return (
                         <span
                           key={s.id}
@@ -504,7 +558,7 @@ export default function Foreclosure() {
                               : 'bg-amber-500/10 text-amber-400 border-amber-500/20'
                           }`}
                         >
-                          W{s.week_number}: {isPaid ? '✓' : `₹${s.amount}`}
+                          W{s.week_number}: {isPaid ? '✓' : `₹${emiDueVal}`}
                         </span>
                       );
                     })}
@@ -522,19 +576,35 @@ export default function Foreclosure() {
                     <p className="text-sm font-black text-emerald-400">₹{Number(loanDetails.summary.totalCollected || 0).toLocaleString()}</p>
                   </div>
                   <div className="bg-amber-500/5 rounded-2xl p-3 border border-amber-500/10 text-center col-span-2 md:col-span-1">
-                    <p className="text-[9px] uppercase font-bold text-amber-400">Unpaid EMIs ({loanDetails.summary.pendingWeeks} wks)</p>
+                    <p className="text-[9px] uppercase font-bold text-amber-400">Unpaid EMI Only ({loanDetails.summary.pendingWeeks} wks)</p>
                     <p className="text-sm font-black text-amber-400">₹{Number(loanDetails.summary.remainingEMISum || 0).toLocaleString()}</p>
                   </div>
                 </div>
+
+                {excludedSavingSum > 0 && (
+                  <div className="bg-sky-500/10 border border-sky-500/25 rounded-2xl p-4 flex items-center justify-between gap-3">
+                    <div>
+                      <p className="text-[10px] font-black uppercase tracking-widest text-sky-300">
+                        Future Weekly Savings Excluded (Not Charged)
+                      </p>
+                      <p className="text-[11px] text-slate-300 mt-0.5">
+                        Foreclosure collects EMI only — uncollected future savings are automatically excluded.
+                      </p>
+                    </div>
+                    <span className="text-base font-black font-mono text-sky-300 shrink-0">
+                      -₹{Number(excludedSavingSum).toLocaleString()}
+                    </span>
+                  </div>
+                )}
 
                 {(loanDetails.summary.availableSavingBalance > 0 || selectedLoan.is_saving_plan) && (
                   <div className="bg-emerald-500/10 border border-emerald-500/25 rounded-2xl p-4 flex items-center justify-between gap-3">
                     <div>
                       <p className="text-[10px] font-black uppercase tracking-widest text-emerald-400">
-                        Member Saving Balance (Carry-Forward)
+                        Member Saving Balance (Passbook Carry-Forward)
                       </p>
                       <p className="text-[11px] text-slate-300 mt-0.5">
-                        Remains available in Savings Passbook for withdrawal/refund after loan closure.
+                        Already saved amount remains safe in Savings Passbook for withdrawal/refund after closure.
                       </p>
                     </div>
                     <span className="text-lg font-black font-mono text-emerald-300 shrink-0">
@@ -546,7 +616,7 @@ export default function Foreclosure() {
                 {/* Foreclosure Calculation Form */}
                 <div className="bg-blue-600/10 border border-blue-500/20 rounded-2xl p-5 space-y-4">
                   <div className="flex justify-between items-center text-sm">
-                    <span className="text-slate-300 font-bold">Remaining EMI Total:</span>
+                    <span className="text-slate-300 font-bold">Remaining EMI Only Total:</span>
                     <span className="font-mono font-bold text-white">₹{loanDetails.summary.remainingEMISum.toLocaleString()}</span>
                   </div>
 
@@ -557,54 +627,94 @@ export default function Foreclosure() {
                     </div>
                   )}
 
-                  {/* Special Discount / Waiver */}
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2 border-t border-white/5">
+                  {/* Special Discount / Waiver (% and ₹ two-way sync) */}
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-white/5">
                     <div>
-                      <span className="text-xs font-bold text-slate-300 block">Interest Rebate / Discount:</span>
-                      <span className="text-[10px] text-slate-500">Waive off interest for early bulk closure</span>
+                      <span className="text-xs font-bold text-slate-300 block">Waiver / Interest Rebate:</span>
+                      <span className="text-[10px] text-slate-500">Enter Waiver % or Discount ₹ (recorded in Manager Control)</span>
                     </div>
-                    <div className="relative w-36">
-                      <span className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 font-bold">₹</span>
-                      <input
-                        type="number"
-                        min="0"
-                        placeholder="0"
-                        value={discountAmount}
-                        onChange={(e) => setDiscountAmount(e.target.value)}
-                        className="w-full bg-slate-900 border border-white/10 text-white rounded-xl py-2 pl-7 pr-3 text-sm font-mono font-bold focus:border-blue-500 outline-none"
-                      />
+                    <div className="flex items-center gap-2">
+                      <div className="relative w-24">
+                        <input
+                          type="number"
+                          min="0"
+                          max="100"
+                          step="0.01"
+                          placeholder="0"
+                          value={waiverPercentage}
+                          onChange={(e) => handleWaiverPercentChange(e.target.value)}
+                          className="w-full bg-slate-900 border border-white/10 text-amber-300 rounded-xl py-2 pl-3 pr-7 text-sm font-mono font-bold focus:border-blue-500 outline-none text-center"
+                        />
+                        <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 font-bold text-xs">%</span>
+                      </div>
+                      <div className="relative w-32">
+                        <span className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 font-bold">₹</span>
+                        <input
+                          type="number"
+                          min="0"
+                          placeholder="0"
+                          value={discountAmount}
+                          onChange={(e) => handleDiscountAmountChange(e.target.value)}
+                          className="w-full bg-slate-900 border border-white/10 text-white rounded-xl py-2 pl-7 pr-3 text-sm font-mono font-bold focus:border-blue-500 outline-none"
+                        />
+                      </div>
                     </div>
                   </div>
 
                   {/* Quick Concession Preset Buttons */}
-                  <div className="flex gap-1.5 flex-wrap pt-1">
+                  <div className="flex gap-1.5 flex-wrap pt-1 items-center">
                     <span className="text-[10px] text-slate-400 font-bold self-center mr-1">Quick Rebate:</span>
                     {[
-                      { label: '0%', val: 0 },
-                      { label: '10%', val: Math.round(grossAmount * 0.10) },
-                      { label: '25%', val: Math.round(grossAmount * 0.25) },
-                      { label: '50%', val: Math.round(grossAmount * 0.50) },
-                      ...(loanDetails.summary.totalPenalty > 0 ? [{ label: '100% Late Fee', val: loanDetails.summary.totalPenalty }] : [])
-                    ].map(p => (
+                      { label: '0%', pct: 0 },
+                      { label: '10%', pct: 10 },
+                      { label: '25%', pct: 25 },
+                      { label: '50%', pct: 50 },
+                    ].map(p => {
+                      const val = Math.round((grossAmount * p.pct) / 100);
+                      const isActive = (p.pct === 0 && discountNum === 0) || (p.pct > 0 && Number(effectiveWaiverPct) === p.pct);
+                      return (
+                        <button
+                          key={p.label}
+                          type="button"
+                          onClick={() => handlePresetWaiver(p.pct)}
+                          className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border transition-all ${
+                            isActive
+                              ? 'bg-blue-500 text-white border-blue-400 shadow-sm'
+                              : 'bg-white/5 text-slate-300 border-white/10 hover:bg-white/10'
+                          }`}
+                        >
+                          {p.label} {p.pct > 0 ? `(₹${val.toLocaleString()})` : ''}
+                        </button>
+                      );
+                    })}
+                    {loanDetails.summary.totalPenalty > 0 && (
                       <button
-                        key={p.label}
                         type="button"
-                        onClick={() => setDiscountAmount(p.val)}
+                        onClick={() => handlePresetWaiver(0, loanDetails.summary.totalPenalty)}
                         className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border transition-all ${
-                          Number(discountAmount) === p.val
+                          discountNum === loanDetails.summary.totalPenalty
                             ? 'bg-blue-500 text-white border-blue-400 shadow-sm'
                             : 'bg-white/5 text-slate-300 border-white/10 hover:bg-white/10'
                         }`}
                       >
-                        {p.label}
+                        100% Late Fee
                       </button>
-                    ))}
+                    )}
                   </div>
+
+                  {discountNum > 0 && (
+                    <div className="flex items-center justify-between bg-amber-500/10 border border-amber-500/20 rounded-xl px-3 py-2 text-xs">
+                      <span className="text-amber-300 font-bold">Waiver Applied (Manager Visible):</span>
+                      <span className="font-mono font-black text-amber-300">
+                        {effectiveWaiverPct}% (-₹{discountNum.toLocaleString()})
+                      </span>
+                    </div>
+                  )}
 
                   {/* Big Settlement Amount */}
                   <div className="pt-3 border-t border-white/10 flex justify-between items-baseline">
                     <span className="text-xs font-black uppercase tracking-wider text-blue-300">
-                      Net Settlement Payable:
+                      Net Settlement Payable (EMI Only):
                     </span>
                     <span className="text-3xl font-black text-white font-mono">
                       ₹{netSettlementPayable.toLocaleString()}
@@ -651,10 +761,10 @@ export default function Foreclosure() {
                     Cancel
                   </button>
                   <button
-                    disabled={isSubmitting || netSettlementPayable < 0}
+                    disabled={isSubmitting || netSettlementPayable < 0 || discountNum > grossAmount}
                     onClick={handleConfirmForeclosure}
                     className={`flex-[2] py-3.5 rounded-xl text-xs font-black uppercase tracking-widest transition-all flex items-center justify-center gap-2 shadow-xl ${
-                      !isSubmitting
+                      !isSubmitting && discountNum <= grossAmount
                         ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950 active:scale-95 shadow-emerald-500/20'
                         : 'bg-slate-800 text-slate-500 cursor-not-allowed'
                     }`}

@@ -19,6 +19,7 @@ export default function Connect() {
   const [isResetting, setIsResetting] = useState(false);
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
   const [backingUp, setBackingUp] = useState(false);
+  const [restoringCloud, setRestoringCloud] = useState(false);
   const [qrAgeSec, setQrAgeSec] = useState(0);
 
   // Test / quick message form
@@ -94,6 +95,29 @@ export default function Connect() {
       setActionBanner({ type: 'error', text: 'Network error backing up session: ' + err.message });
     } finally {
       setBackingUp(false);
+    }
+  };
+
+  const handleRestoreCloud = async () => {
+    if (restoringCloud) return;
+    setRestoringCloud(true);
+    setActionBanner(null);
+    try {
+      const res = await fetch(`${API_URL}/api/whatsapp/restore-cloud`, { method: 'POST' });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        setActionBanner({
+          type: 'success',
+          text: 'Restored saved WhatsApp session from Supabase Storage! Reconnecting now...'
+        });
+        setTimeout(() => fetchWaStatus(), 1500);
+      } else {
+        setActionBanner({ type: 'error', text: data.message || data.error || 'No saved session found in Supabase Storage.' });
+      }
+    } catch (err) {
+      setActionBanner({ type: 'error', text: 'Network error restoring session: ' + err.message });
+    } finally {
+      setRestoringCloud(false);
     }
   };
 
@@ -410,6 +434,14 @@ export default function Connect() {
 
               <div className="flex flex-wrap items-center justify-center gap-3">
                 <button
+                  onClick={handleRestoreCloud}
+                  disabled={restoringCloud || isResetting}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 disabled:opacity-50 border border-sky-500/30 text-xs font-bold text-sky-300 transition-all"
+                >
+                  <FaCloud className={restoringCloud ? 'animate-pulse' : ''} />
+                  {restoringCloud ? 'Restoring...' : 'Restore from Supabase'}
+                </button>
+                <button
                   onClick={handleRefreshQR}
                   disabled={isResetting}
                   className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 disabled:opacity-50 border border-white/10 text-xs font-bold text-slate-200 transition-all"
@@ -437,14 +469,24 @@ export default function Connect() {
                     : 'Waking up backend server (Render may take 20-40s if idle)...'}
                 </p>
               </div>
-              <button
-                onClick={handleRefreshQR}
-                disabled={isResetting}
-                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-black uppercase tracking-wider transition-all"
-              >
-                <FaSyncAlt className={isResetting ? 'animate-spin' : ''} />
-                Force Fresh QR Code
-              </button>
+              <div className="flex flex-wrap items-center justify-center gap-3">
+                <button
+                  onClick={handleRestoreCloud}
+                  disabled={restoringCloud || isResetting}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 disabled:opacity-50 border border-sky-500/30 text-xs font-bold text-sky-300 transition-all"
+                >
+                  <FaCloud className={restoringCloud ? 'animate-pulse' : ''} />
+                  {restoringCloud ? 'Restoring...' : 'Restore from Supabase'}
+                </button>
+                <button
+                  onClick={handleRefreshQR}
+                  disabled={isResetting}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-black uppercase tracking-wider transition-all"
+                >
+                  <FaSyncAlt className={isResetting ? 'animate-spin' : ''} />
+                  Force Fresh QR Code
+                </button>
+              </div>
             </div>
           )}
         </div>
