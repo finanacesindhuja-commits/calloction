@@ -1217,8 +1217,9 @@ app.get('/api/stats', cacheMiddleware(15), async (req, res) => {
 // GET Centers with Active Collections (strictly scheduled_date === targetDate, just like original day-wise flow)
 app.get('/api/centers', cacheMiddleware(15), async (req, res) => {
   try {
-    const { staffId, date } = req.query;
-    const cacheKey = `/api/centers?staffId=${staffId || ''}&date=${date || ''}`;
+    const { staffId, date, includeAll } = req.query;
+    const includeAllFlag = String(includeAll || '').toLowerCase() === 'true';
+    const cacheKey = `/api/centers?staffId=${staffId || ''}&date=${date || ''}&includeAll=${includeAllFlag ? 'true' : ''}`;
 
     const result = await coalesceRequest(cacheKey, async () => {
       const today = getTodayIST();
@@ -1247,10 +1248,9 @@ app.get('/api/centers', cacheMiddleware(15), async (req, res) => {
 
       const { data: rawDateSchedules, error: schError } = await schQuery;
       if (schError) throw schError;
-      if (!rawDateSchedules || rawDateSchedules.length === 0) return [];
 
       // Exclude schedules belonging to closed/foreclosed loans
-      const candidateLoanIds = [...new Set(rawDateSchedules.map(s => s.loan_id).filter(Boolean))];
+      const candidateLoanIds = [...new Set((rawDateSchedules || []).map(s => s.loan_id).filter(Boolean))];
       const loanStatusMap = {};
       if (candidateLoanIds.length > 0) {
         const { data: loanRows } = await supabase
@@ -1262,8 +1262,8 @@ app.get('/api/centers', cacheMiddleware(15), async (req, res) => {
         });
       }
 
-      const activeCenterIds = [...new Set(
-        rawDateSchedules
+      const todayScheduledCenterSet = new Set(
+        (rawDateSchedules || [])
           .filter(s => {
             if (!s.center_id) return false;
             const loanStatus = s.loan_id ? loanStatusMap[s.loan_id] : null;
@@ -1271,7 +1271,26 @@ app.get('/api/centers', cacheMiddleware(15), async (req, res) => {
             return !isScheduleEffectivelySettled(s, loanStatus);
           })
           .map(s => s.center_id)
-      )];
+      );
+
+      let activeCenterIds = [...todayScheduledCenterSet];
+      if (includeAllFlag) {
+        // Dashboard needs ALL centers assigned to this staff that have active/closed loans (all days of week)
+        let allLoansQuery = supabase
+          .from('loans')
+          .select('center_id')
+          .in('status', ['DISBURSED', 'ACTIVE', 'CREDITED', 'SANCTIONED', 'CLOSED']);
+        if (staffCenterIds) {
+          allLoansQuery = allLoansQuery.in('center_id', staffCenterIds);
+        }
+        const { data: allLoanCenters, error: alcErr } = await allLoansQuery;
+        if (alcErr) throw alcErr;
+        activeCenterIds = [...new Set([
+          ...activeCenterIds,
+          ...(allLoanCenters || []).map(l => l.center_id).filter(Boolean)
+        ])];
+      }
+
       if (activeCenterIds.length === 0) return [];
 
       let centerQuery = supabase
@@ -1287,7 +1306,7 @@ app.get('/api/centers', cacheMiddleware(15), async (req, res) => {
       const { data: centers, error: centerError } = await centerQuery;
       if (centerError) throw centerError;
 
-      // Count any Partial (or short-paid Received) schedules inside these today-active centers (informational only)
+      // Count any Partial (or short-paid Received) schedules inside these centers (informational only)
       const { data: activeCenterLoans } = await supabase
         .from('loans')
         .select('id, status')
@@ -1324,11 +1343,23 @@ app.get('/api/centers', cacheMiddleware(15), async (req, res) => {
         }
       });
 
-      return (centers || []).map(c => ({
+      const mapped = (centers || []).map(c => ({
         ...c,
-        hasTodaySchedule: true,
+        hasTodaySchedule: todayScheduledCenterSet.has(c.id),
         partialCount: partialCountMap[c.id] || 0
       }));
+
+      if (includeAllFlag) {
+        // Put Today-active centers & centers with Partial balances first while keeping alphabetical order inside groups
+        mapped.sort((a, b) => {
+          const aScore = (a.hasTodaySchedule ? 2 : 0) + (a.partialCount > 0 ? 1 : 0);
+          const bScore = (b.hasTodaySchedule ? 2 : 0) + (b.partialCount > 0 ? 1 : 0);
+          if (bScore !== aScore) return bScore - aScore;
+          return String(a.name || '').localeCompare(String(b.name || ''));
+        });
+      }
+
+      return mapped;
     });
     
     res.json(result);

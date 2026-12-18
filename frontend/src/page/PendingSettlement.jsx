@@ -54,6 +54,8 @@ export default function PendingSettlement() {
   const [searchTerm, setSearchTerm] = useState('');
   const [pendingMembers, setPendingMembers] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [fetchError, setFetchError] = useState(null);
+  const todayIst = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
 
   // Selected Member / Loan for Settlement Modal
   const [selectedLoanId, setSelectedLoanId] = useState(null);
@@ -86,18 +88,21 @@ export default function PendingSettlement() {
     const signal = abortRef.current.signal;
 
     setLoading(true);
+    setFetchError(null);
     try {
       const url = search && search.trim()
         ? `${API_URL}/api/pending-settlement/members?search=${encodeURIComponent(search.trim())}`
         : `${API_URL}/api/pending-settlement/members?onlyPartial=true`;
       const res = await fetch(url, { signal });
-      if (res.ok) {
-        const data = await res.json();
-        setPendingMembers(Array.isArray(data) ? data : []);
+      if (!res.ok) {
+        throw new Error(`Server returned HTTP ${res.status}`);
       }
+      const data = await res.json();
+      setPendingMembers(Array.isArray(data) ? data : []);
     } catch (err) {
       if (err.name === 'AbortError') return; // Stale request cancelled — ignore
       console.error('Error fetching pending members:', err);
+      setFetchError('Could not load data right now. Server may be waking up — tap Retry.');
     } finally {
       setLoading(false);
     }
@@ -403,6 +408,17 @@ export default function PendingSettlement() {
         <div className="flex justify-center p-20">
           <div className="animate-spin rounded-full h-12 w-12 border-t-2 border-b-2 border-amber-500"></div>
         </div>
+      ) : fetchError ? (
+        <div className="bg-rose-500/10 border border-rose-500/30 rounded-3xl p-12 text-center space-y-4">
+          <p className="text-sm font-bold text-rose-300">{fetchError}</p>
+          <button
+            type="button"
+            onClick={() => doFetch(searchTerm)}
+            className="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs uppercase tracking-wider"
+          >
+            Retry Loading
+          </button>
+        </div>
       ) : pendingMembers.length > 0 ? (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
           {pendingMembers.map(item => {
@@ -478,6 +494,14 @@ export default function PendingSettlement() {
                     {item.lastPaymentAt && (
                       <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-200 font-semibold">
                         Paid On: {formatDisplayDateTime(item.lastPaymentAt)}
+                        {(() => {
+                          const d = new Date(item.lastPaymentAt);
+                          return !Number.isNaN(d.getTime()) && new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(d) === todayIst;
+                        })() && (
+                          <span className="ml-1 px-1.5 py-0.2 rounded bg-emerald-500/30 text-emerald-200 text-[8px] font-black uppercase">
+                            Today
+                          </span>
+                        )}
                       </span>
                     )}
                   </div>

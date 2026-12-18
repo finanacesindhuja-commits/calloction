@@ -1,11 +1,14 @@
 import React, { useState, useEffect } from 'react';
-import { FaUsers, FaSearch, FaCheckCircle, FaExclamationCircle, FaLock, FaCheck, FaTrophy, FaCoins } from 'react-icons/fa';
+import { useNavigate } from 'react-router-dom';
+import { FaUsers, FaSearch, FaCheckCircle, FaExclamationCircle, FaLock, FaCheck, FaTrophy, FaCoins, FaArrowRight } from 'react-icons/fa';
 import API_URL, { LOAN_APP_URL } from '../apiConfig';
 import SuccessCelebrationModal from '../components/SuccessCelebrationModal';
 
 export default function Collections() {
+  const navigate = useNavigate();
   const getTodayIST = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
   const [centers, setCenters] = useState([]);
+  const [staffPartialMembers, setStaffPartialMembers] = useState([]);
   const [selectedCenter, setSelectedCenter] = useState('');
   const [selectedDate, setSelectedDate] = useState(getTodayIST);
   const [members, setMembers] = useState([]);
@@ -30,10 +33,25 @@ export default function Collections() {
 
   useEffect(() => {
     fetchCenters();
+    fetchStaffPartialMembers();
     checkWhatsAppStatus();
     const interval = setInterval(checkWhatsAppStatus, 20000);
     return () => clearInterval(interval);
   }, []);
+
+  const fetchStaffPartialMembers = async () => {
+    try {
+      const staffId = localStorage.getItem('staffId');
+      const url = staffId
+        ? `${API_URL}/api/pending-settlement/members?onlyPartial=true&staffId=${encodeURIComponent(staffId)}`
+        : `${API_URL}/api/pending-settlement/members?onlyPartial=true`;
+      const res = await fetch(url);
+      if (res.ok) {
+        const data = await res.json();
+        setStaffPartialMembers(Array.isArray(data) ? data : []);
+      }
+    } catch (_) {}
+  };
 
   const checkWhatsAppStatus = async () => {
     try {
@@ -476,6 +494,7 @@ export default function Collections() {
               setEmiAmounts({});
               setSavingAmounts({});
               fetchCenters(selectedDate);
+              fetchStaffPartialMembers();
             }
           });
           return;
@@ -504,6 +523,7 @@ export default function Collections() {
             setEmiAmounts({});
             setSavingAmounts({});
             fetchCenters(selectedDate); // Refresh centers list to reflect paid status
+            fetchStaffPartialMembers();
           }
         });
       } else {
@@ -926,10 +946,68 @@ export default function Collections() {
           )}
         </div>
       ) : (
-        <div className="bg-slate-900/50 border border-dashed border-white/10 rounded-[2.5rem] p-20 text-center tracking-tighter">
-          <div className="inline-flex items-center justify-center w-20 h-20 rounded-full bg-slate-800 mb-6 text-4xl">🔎</div>
-          <h2 className="text-2xl font-bold text-white/60 mb-2 uppercase">Ready to Collect</h2>
-          <p className="text-white/30 max-w-sm mx-auto">Select a collection date and active center to begin inputting cash counts.</p>
+        <div className="space-y-6">
+          <div className="bg-slate-900/50 border border-dashed border-white/10 rounded-[2.5rem] p-12 md:p-16 text-center tracking-tighter">
+            <div className="inline-flex items-center justify-center w-20 h-20 rounded-full bg-slate-800 mb-6 text-4xl">🔎</div>
+            <h2 className="text-2xl font-bold text-white/60 mb-2 uppercase">Ready to Collect</h2>
+            <p className="text-white/30 max-w-sm mx-auto">Select a collection date and active center to begin inputting cash counts.</p>
+          </div>
+
+          {staffPartialMembers.length > 0 && (
+            <div className="bg-amber-500/5 border border-amber-500/20 rounded-[2rem] p-5 md:p-6">
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-4">
+                <div>
+                  <h3 className="text-sm font-black text-amber-300 uppercase tracking-wider flex items-center gap-2">
+                    <FaCoins size={13} />
+                    Partial Payment Balances Across All Centers ({staffPartialMembers.length})
+                  </h3>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    Includes today&apos;s Partial payments (e.g. other day centers) — EMI balance only, no old penalty added.
+                  </p>
+                </div>
+                <button
+                  onClick={() => navigate('/pending-settlement')}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-[11px] uppercase tracking-wider transition-all shrink-0 self-start sm:self-auto"
+                >
+                  Open Pending Settlement <FaArrowRight size={10} />
+                </button>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                {staffPartialMembers.map(pm => {
+                  const parsedPaid = pm.lastPaymentAt ? new Date(pm.lastPaymentAt) : null;
+                  const paidToday = parsedPaid && !Number.isNaN(parsedPaid.getTime()) && new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(parsedPaid) === getTodayIST();
+                  return (
+                    <button
+                      key={pm.loanId}
+                      type="button"
+                      onClick={() => navigate('/pending-settlement')}
+                      className="text-left bg-slate-900/70 hover:bg-slate-900 border border-amber-500/20 hover:border-amber-400/50 rounded-2xl p-3.5 transition-all"
+                    >
+                      <div className="flex items-start justify-between gap-2 mb-1">
+                        <div>
+                          <p className="font-bold text-white text-sm uppercase">{pm.memberName}</p>
+                          <p className="text-[10px] text-amber-300 font-mono font-bold uppercase">{pm.centerName}</p>
+                        </div>
+                        <div className="text-right">
+                          <span className="font-mono font-black text-amber-300 text-sm">
+                            Bal ₹{Number(pm.pendingEMITotal || 0).toLocaleString()}
+                          </span>
+                          {paidToday && (
+                            <span className="block text-[9px] font-black text-emerald-400 uppercase">Paid Today</span>
+                          )}
+                        </div>
+                      </div>
+                      <p className="text-[10px] text-slate-400 font-mono">
+                        Bill ₹{Number(pm.scheduledEMITotal || 0).toLocaleString()} •{' '}
+                        <span className="text-emerald-400 font-bold">Paid ₹{Number(pm.partialPaidTotal || 0).toLocaleString()}</span>
+                        {pm.oldestDueDate ? ` • Due ${pm.oldestDueDate}` : ''}
+                      </p>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
       )}
       {/* Custom premium celebration modal notification */}

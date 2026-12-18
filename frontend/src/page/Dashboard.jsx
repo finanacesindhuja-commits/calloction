@@ -2,12 +2,35 @@ import { useState, useEffect } from 'react';
 import { 
   FaUserCircle, FaHistory, FaUsers, FaArrowRight, FaArrowLeft, 
   FaPrint, FaCheckCircle, FaClock, FaRegCheckCircle, FaFingerprint,
-  FaLock, FaCheck, FaTrophy
+  FaLock, FaCheck, FaTrophy, FaSearch
 } from 'react-icons/fa';
 import API_URL from '../apiConfig';
 
+const formatIstDateTime = (isoStr) => {
+  if (!isoStr) return null;
+  const parsed = new Date(isoStr);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return parsed.toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true
+  });
+};
+
+const toIstYmd = (isoStr) => {
+  if (!isoStr) return null;
+  const parsed = new Date(isoStr);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(parsed);
+};
+
 export default function Dashboard() {
   const [centers, setCenters] = useState([]);
+  const [centerSearch, setCenterSearch] = useState('');
   const [selectedCenter, setSelectedCenter] = useState(null);
   const [selectedMember, setSelectedMember] = useState(null);
   const [billData, setBillData] = useState({ schedules: [], members: [] });
@@ -45,7 +68,7 @@ export default function Dashboard() {
   const fetchCenters = async () => {
     try {
       const staffId = localStorage.getItem('staffId');
-      const res = await fetch(`${apiUrl}/api/centers?staffId=${staffId}`);
+      const res = await fetch(`${apiUrl}/api/centers?staffId=${staffId}&includeAll=true`);
       const data = await res.json();
       if (res.ok) setCenters(data);
     } catch (err) { console.error('Centers error:', err); }
@@ -162,12 +185,28 @@ export default function Dashboard() {
           {/* STEP 1: Center Selection */}
           {!selectedCenter ? (
             <div className="lg:col-span-12 space-y-6">
-              <div className="flex items-center gap-3 mb-2">
-                <div className="w-2 h-2 bg-blue-500 rounded-full animate-pulse-soft"></div>
-                <h2 className="text-sm font-black text-white uppercase tracking-widest">1. Select Field Center</h2>
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-2">
+                <div className="flex items-center gap-3">
+                  <div className="w-2 h-2 bg-blue-500 rounded-full animate-pulse-soft"></div>
+                  <h2 className="text-sm font-black text-white uppercase tracking-widest">
+                    1. Select Field Center ({centers.length})
+                  </h2>
+                </div>
+                <div className="relative w-full sm:w-72">
+                  <FaSearch className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-500" size={12} />
+                  <input
+                    type="text"
+                    placeholder="Search center (e.g. PANANGUDI-08)..."
+                    value={centerSearch}
+                    onChange={(e) => setCenterSearch(e.target.value)}
+                    className="w-full bg-slate-900 border border-white/10 text-white rounded-xl pl-9 pr-3 py-2.5 text-xs focus:ring-2 focus:ring-blue-500 outline-none"
+                  />
+                </div>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
-                {centers.map(center => (
+                {centers
+                  .filter(c => !centerSearch.trim() || String(c.name || '').toLowerCase().includes(centerSearch.trim().toLowerCase()))
+                  .map(center => (
                   <button 
                     key={center.id}
                     onClick={() => fetchBills(center.id)}
@@ -177,7 +216,19 @@ export default function Dashboard() {
                       <div className="w-12 h-12 bg-white/5 rounded-2xl flex items-center justify-center group-hover:bg-blue-500/10 group-hover:text-blue-400 transition-colors">
                         <FaUsers size={20} />
                       </div>
-                      <FaArrowRight className="text-slate-700 group-hover:text-blue-500 transform group-hover:translate-x-1 transition-all" />
+                      <div className="flex items-center gap-1.5 flex-wrap justify-end">
+                        {center.hasTodaySchedule && (
+                          <span className="px-2 py-0.5 rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[9px] font-black uppercase">
+                            Today
+                          </span>
+                        )}
+                        {center.partialCount > 0 && (
+                          <span className="px-2 py-0.5 rounded-lg bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[9px] font-black uppercase">
+                            {center.partialCount} Partial
+                          </span>
+                        )}
+                        <FaArrowRight className="text-slate-700 group-hover:text-blue-500 transform group-hover:translate-x-1 transition-all" />
+                      </div>
                     </div>
                     <h3 className="text-2xl font-black text-white mb-1 group-hover:text-blue-400 transition-colors uppercase tracking-tight">{center.name}</h3>
                     <p className="text-[10px] text-slate-500 uppercase font-black tracking-widest">{center.meeting_day || 'Weekly Access'}</p>
@@ -323,7 +374,9 @@ export default function Dashboard() {
                           const isSettled = isSettledStatus(week, selectedMember?.status);
                           const collectedAmt = Number(week.collected_amount || 0);
                           const isPartial = !isSettled && (String(week.status || '').trim().toLowerCase() === 'partial' || collectedAmt > 0);
-                          const remainingDue = Math.max(0, Number(week.amount || 0) + (Number(week.penalty) || 0) - collectedAmt);
+                          const emiBalance = Math.max(0, Number(week.amount || 0) - collectedAmt);
+                          const paidToday = collectedAmt > 0 && toIstYmd(week.approved_at) === today;
+                          const paidAtStr = formatIstDateTime(week.approved_at);
                           return (
                           <div key={week.id} className={`p-6 rounded-3xl border transition-all ${
                             isSettled
@@ -339,28 +392,40 @@ export default function Dashboard() {
                                 </p>
                                 <p className="text-[10px] text-blue-400 font-medium font-mono">{week.scheduled_date}</p>
                               </div>
-                              {isSettled ? (
-                                <FaCheckCircle className="text-emerald-400 shadow-emerald-500/50" />
-                              ) : isPartial ? (
-                                <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[9px] font-black uppercase">
-                                  Partial
-                                </span>
-                              ) : (
-                                <FaClock className="text-amber-500/40" />
-                              )}
+                              <div className="flex items-center gap-1.5 flex-wrap justify-end">
+                                {paidToday && (
+                                  <span className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[9px] font-black uppercase">
+                                    Paid Today
+                                  </span>
+                                )}
+                                {isSettled ? (
+                                  <FaCheckCircle className="text-emerald-400 shadow-emerald-500/50" />
+                                ) : isPartial ? (
+                                  <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[9px] font-black uppercase">
+                                    Partial
+                                  </span>
+                                ) : (
+                                  <FaClock className="text-amber-500/40" />
+                                )}
+                              </div>
                             </div>
                             <div className="mb-6">
                               <p className="text-[10px] text-slate-500 uppercase font-black mb-1">
-                                {isSettled ? 'Collected' : isPartial ? 'Partial Balance Due' : 'Remaining Due'}
+                                {isSettled ? 'Collected' : isPartial ? 'Partial Balance (EMI Only)' : 'Remaining Due'}
                               </p>
                               <h4 className="text-2xl font-black text-white tracking-tighter">
-                                ₹{(isSettled ? (collectedAmt || Number(week.amount || 0)) : remainingDue).toLocaleString()}
+                                ₹{(isSettled ? (collectedAmt || Number(week.amount || 0)) : isPartial ? emiBalance : Number(week.amount || 0)).toLocaleString()}
                               </h4>
                               {isPartial && (
                                 <div className="mt-1.5 flex items-center justify-between text-[10px] font-bold">
                                   <span className="text-slate-400">Bill: ₹{Number(week.amount || 0).toLocaleString()}</span>
                                   <span className="text-emerald-400">Paid: ₹{collectedAmt.toLocaleString()}</span>
                                 </div>
+                              )}
+                              {paidAtStr && collectedAmt > 0 && (
+                                <p className="text-[9px] text-emerald-300/80 font-mono mt-1">
+                                  {paidAtStr}
+                                </p>
                               )}
                             </div>
                             
