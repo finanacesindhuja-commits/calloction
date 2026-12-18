@@ -241,36 +241,45 @@ export default function Collections() {
       if (s.week_number) weekStrings.push(`Week ${s.week_number}${split.isPartial ? ' (Partial)' : ''}`);
     });
 
-    // Identify prior-date Partial balances purely for visibility (never add to today's target or include old penalties)
+    // Identify prior-date Partial balances & prior-date Full Pending weeks purely for visibility (never add to today's target or include old penalties)
     let prevPartialBalance = 0;
     let prevPartialPaid = 0;
     let prevPartialScheduled = 0;
     const prevPartialDetails = [];
+    let prevFullPendingBalance = 0;
+    const prevFullPendingDetails = [];
 
     memberSchedules.forEach(s => {
       const sDate = String(s.scheduled_date || '').split('T')[0].split(' ')[0];
       const isSettled = isScheduleEffectivelySettled(s, member.status);
+      if (isSettled || !sDate || sDate >= selectedDate) return;
       const cleanStatus = String(s.status || '').trim().toLowerCase();
       const colAmt = Number(s.collected_amount || 0);
       const billAmt = Number(s.amount || 0);
-      const isPartial = !isSettled && (cleanStatus === 'partial' || (colAmt > 0 && billAmt > 0 && colAmt < billAmt) || colAmt > 0);
-      if (isPartial && sDate && sDate < selectedDate) {
-        const split = computeScheduleSplit(s, member);
-        const balOnly = Math.max(0, Number(split.emiDue || 0) + Number(split.savingDue || 0));
+      const isPartial = cleanStatus === 'partial' || (colAmt > 0 && billAmt > 0 && colAmt < billAmt) || colAmt > 0;
+      const balOnly = Math.max(0, billAmt - colAmt);
+      if (isPartial) {
         prevPartialBalance += balOnly;
-        prevPartialPaid += Number(split.collectedSoFar || 0);
-        prevPartialScheduled += Number(split.totalAmount || 0);
+        prevPartialPaid += colAmt;
+        prevPartialScheduled += billAmt;
         prevPartialDetails.push({
           weekNumber: s.week_number,
           date: sDate,
           balance: balOnly,
-          paid: Number(split.collectedSoFar || 0),
-          bill: Number(split.totalAmount || 0)
+          paid: colAmt,
+          bill: billAmt
+        });
+      } else {
+        prevFullPendingBalance += balOnly;
+        prevFullPendingDetails.push({
+          weekNumber: s.week_number,
+          date: sDate,
+          balance: balOnly
         });
       }
     });
 
-    if (prevPartialBalance > 0 || hasPartial) {
+    if (prevPartialBalance > 0 || hasPartial || prevFullPendingBalance > 0) {
       centerPartialMembers.push({
         memberId: member.id,
         memberName: member.member_name,
@@ -278,6 +287,8 @@ export default function Collections() {
         paid: hasPartial ? partialPaid : prevPartialPaid,
         bill: hasPartial ? scheduledTotal : prevPartialScheduled,
         details: prevPartialDetails,
+        fullPendingBalance: prevFullPendingBalance,
+        fullPendingDetails: prevFullPendingDetails,
         sameDay: hasPartial
       });
     }
@@ -294,6 +305,8 @@ export default function Collections() {
       prevPartialPaid,
       prevPartialScheduled,
       prevPartialDetails,
+      prevFullPendingBalance,
+      prevFullPendingDetails,
       isSavingPlan,
       planName: member.scheme_name || (isSavingPlan ? 'Saving Plan' : ''),
       penalty: penaltyAmount,
@@ -615,7 +628,7 @@ export default function Collections() {
               {centerPartialMembers.length > 0 && (
                 <div className="px-6 py-3.5 bg-amber-500/10 border-b border-amber-500/20 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
                   <div className="flex items-center gap-2 text-xs font-black text-amber-300 uppercase tracking-wider">
-                    <span>Partial Payment Info ({centerPartialMembers.length})</span>
+                    <span>Prior Partial &amp; Pending Info ({centerPartialMembers.length})</span>
                     <span className="text-[10px] font-semibold text-amber-200/70 normal-case tracking-normal">
                       • EMI Balance only (not added to today&apos;s target, no old penalty)
                     </span>
@@ -626,8 +639,11 @@ export default function Collections() {
                         key={pm.memberId}
                         className="text-[10px] px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-200 border border-amber-500/30 font-mono font-bold"
                       >
-                        {pm.memberName}: Partial Bal ₹{Number(pm.balance || 0).toLocaleString()}
-                        {pm.details?.length > 0 ? ` (${pm.details.map(d => `W${d.weekNumber || '?'} • ${d.date}`).join(', ')})` : ''}
+                        {pm.memberName}:{' '}
+                        {pm.balance > 0 ? `Partial Bal ₹${Number(pm.balance).toLocaleString()}` : ''}
+                        {pm.details?.length > 0 ? ` (${pm.details.map(d => `W${d.weekNumber || '?'} ${d.date}`).join(', ')})` : ''}
+                        {pm.balance > 0 && pm.fullPendingBalance > 0 ? ' + ' : ''}
+                        {pm.fullPendingBalance > 0 ? `Full Pending ₹${Number(pm.fullPendingBalance).toLocaleString()} (${pm.fullPendingDetails?.length || 1}w)` : ''}
                       </span>
                     ))}
                   </div>
@@ -714,6 +730,11 @@ export default function Collections() {
                                         Partial Bal: ₹{Number(targetInfo.prevPartialBalance || 0).toLocaleString()}
                                       </span>
                                     )}
+                                    {targetInfo.prevFullPendingBalance > 0 && (
+                                      <span className="text-[9px] px-2 py-0.5 bg-rose-500/15 text-rose-300 border border-rose-500/30 rounded font-black tracking-wider uppercase">
+                                        Full Pending ({targetInfo.prevFullPendingDetails?.length || 1}w): ₹{Number(targetInfo.prevFullPendingBalance || 0).toLocaleString()}
+                                      </span>
+                                    )}
                                     {targetInfo.isSavingPlan && (
                                       <span className="text-[9px] px-2 py-0.5 bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 rounded font-black tracking-wider uppercase flex items-center gap-1">
                                         <FaCoins size={9} /> Saving Plan
@@ -740,6 +761,12 @@ export default function Collections() {
                                       <span className="px-2 py-1 bg-amber-500/15 text-amber-300 text-[10px] font-black rounded-lg font-mono border border-amber-500/30">
                                         Partial: Bill ₹{Number(targetInfo.prevPartialScheduled || 0).toLocaleString()} • Paid ₹{Number(targetInfo.prevPartialPaid || 0).toLocaleString()} • Bal ₹{Number(targetInfo.prevPartialBalance || 0).toLocaleString()}
                                         {targetInfo.prevPartialDetails?.length > 0 ? ` (${targetInfo.prevPartialDetails.map(d => `W${d.weekNumber || '?'} ${d.date}`).join(', ')})` : ''}
+                                      </span>
+                                    )}
+                                    {targetInfo.prevFullPendingBalance > 0 && (
+                                      <span className="px-2 py-1 bg-rose-500/15 text-rose-300 text-[10px] font-black rounded-lg font-mono border border-rose-500/30">
+                                        Full Pending: ₹{Number(targetInfo.prevFullPendingBalance || 0).toLocaleString()}
+                                        {targetInfo.prevFullPendingDetails?.length > 0 ? ` (${targetInfo.prevFullPendingDetails.map(d => `W${d.weekNumber || '?'} ${d.date}`).join(', ')})` : ''}
                                       </span>
                                     )}
                                     {targetInfo.isSavingPlan && (
@@ -992,6 +1019,11 @@ export default function Collections() {
                           <span className="font-mono font-black text-amber-300 text-sm">
                             Bal ₹{Number(pm.pendingEMITotal || 0).toLocaleString()}
                           </span>
+                          {pm.fullPendingEmiTotal > 0 && (
+                            <span className="block text-[9px] font-bold text-rose-300">
+                              P:₹{Number(pm.partialEmiBalTotal || 0).toLocaleString()} + Full:₹{Number(pm.fullPendingEmiTotal || 0).toLocaleString()}
+                            </span>
+                          )}
                           {paidToday && (
                             <span className="block text-[9px] font-black text-emerald-400 uppercase">Paid Today</span>
                           )}

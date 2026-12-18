@@ -124,7 +124,7 @@ export default function Dashboard() {
             String(s.loan_id || s.member_id || '') === memberIdKey ||
             (s.member_name?.trim().toLowerCase() === selectedMember.member_name?.trim().toLowerCase())
           );
-          const hasTodayPending = mSchedules.some(s => s.scheduled_date?.split('T')[0].split(' ')[0] === today && s.status !== 'Paid' && s.status !== 'Received' && s.status !== 'Verified');
+          const hasTodayPending = mSchedules.some(s => s.scheduled_date?.split('T')[0].split(' ')[0] === today && !isSettledStatus(s, selectedMember.status));
           if (!hasTodayPending) {
             setSelectedMember(null);
           }
@@ -227,6 +227,11 @@ export default function Dashboard() {
                             {center.partialCount} Partial
                           </span>
                         )}
+                        {center.fullPendingCount > 0 && (
+                          <span className="px-2 py-0.5 rounded-lg bg-rose-500/20 text-rose-300 border border-rose-500/30 text-[9px] font-black uppercase">
+                            {center.fullPendingCount} Full Due
+                          </span>
+                        )}
                         <FaArrowRight className="text-slate-700 group-hover:text-blue-500 transform group-hover:translate-x-1 transition-all" />
                       </div>
                     </div>
@@ -279,8 +284,14 @@ export default function Dashboard() {
                         // ✅ CLOSED = only when DB loan status is 'CLOSED' (all EMIs paid & verified by backend)
                         const isClosed = member.status === 'CLOSED' || closedLoanIds.has(member.id);
                         const partialScheds = mSchedules.filter(s => !isSettledStatus(s, member.status) && (String(s.status || '').trim().toLowerCase() === 'partial' || Number(s.collected_amount || 0) > 0));
+                        const fullOverdueScheds = mSchedules.filter(s => {
+                          const sDate = String(s.scheduled_date || '').split('T')[0].split(' ')[0];
+                          const isPart = String(s.status || '').trim().toLowerCase() === 'partial' || Number(s.collected_amount || 0) > 0;
+                          return !isSettledStatus(s, member.status) && !isPart && sDate && sDate <= today;
+                        });
                         const partialPaidSum = partialScheds.reduce((sum, s) => sum + Number(s.collected_amount || 0), 0);
-                        const partialDueSum = partialScheds.reduce((sum, s) => sum + Math.max(0, Number(s.amount || 0) + (Number(s.penalty) || 0) - Number(s.collected_amount || 0)), 0);
+                        const partialDueSum = partialScheds.reduce((sum, s) => sum + Math.max(0, Number(s.amount || 0) - Number(s.collected_amount || 0)), 0);
+                        const fullDueSum = fullOverdueScheds.reduce((sum, s) => sum + Math.max(0, Number(s.amount || 0)), 0);
 
                         return (
                           <button 
@@ -291,6 +302,8 @@ export default function Dashboard() {
                                 ? 'bg-yellow-500/5 border-yellow-500/20 cursor-default opacity-80'
                                 : partialScheds.length > 0
                                 ? 'bg-amber-500/5 border-amber-500/30 hover:border-amber-400/60 hover:bg-amber-500/10'
+                                : fullOverdueScheds.length > 0
+                                ? 'bg-rose-500/5 border-rose-500/30 hover:border-rose-400/60 hover:bg-rose-500/10'
                                 : 'bg-slate-800/40 border-white/5 hover:border-indigo-500/50 hover:bg-indigo-600/5'
                             }`}
                           >
@@ -309,9 +322,18 @@ export default function Dashboard() {
                                 <div className="flex items-center gap-1.5 text-[10px] font-black text-yellow-400 uppercase bg-yellow-500/10 border border-yellow-500/20 px-3 py-1 rounded-lg">
                                   <FaTrophy size={10} /> CLOSED
                                 </div>
-                              ) : partialScheds.length > 0 ? (
-                                <div className="text-[10px] font-black text-amber-300 uppercase bg-amber-500/15 border border-amber-500/30 px-2.5 py-1 rounded-lg">
-                                  Partial ({partialScheds.length})
+                              ) : (partialScheds.length > 0 || fullOverdueScheds.length > 0) ? (
+                                <div className="flex flex-wrap gap-1 justify-end">
+                                  {partialScheds.length > 0 && (
+                                    <div className="text-[10px] font-black text-amber-300 uppercase bg-amber-500/15 border border-amber-500/30 px-2.5 py-1 rounded-lg">
+                                      Partial ({partialScheds.length})
+                                    </div>
+                                  )}
+                                  {fullOverdueScheds.length > 0 && (
+                                    <div className="text-[10px] font-black text-rose-300 uppercase bg-rose-500/15 border border-rose-500/30 px-2.5 py-1 rounded-lg">
+                                      Full Due ({fullOverdueScheds.length})
+                                    </div>
+                                  )}
                                 </div>
                               ) : (
                                 <div className="text-[10px] font-black text-emerald-400 uppercase bg-emerald-500/10 px-2 py-1 rounded-lg">Active</div>
@@ -325,10 +347,14 @@ export default function Dashboard() {
                               <span className="text-slate-500">Fixed Week:</span>
                               <span className="font-black text-white">₹{(mSchedules[0]?.amount || 0)}</span>
                             </div>
-                            {!isClosed && partialScheds.length > 0 && (
-                              <div className="mt-2.5 pt-2.5 border-t border-amber-500/15 flex justify-between items-center text-[11px] font-bold">
-                                <span className="text-emerald-400">Paid: ₹{partialPaidSum.toLocaleString()}</span>
-                                <span className="text-amber-300">Bal: ₹{partialDueSum.toLocaleString()}</span>
+                            {!isClosed && (partialScheds.length > 0 || fullOverdueScheds.length > 0) && (
+                              <div className="mt-2.5 pt-2.5 border-t border-amber-500/15 flex flex-wrap justify-between items-center gap-1 text-[11px] font-bold">
+                                {partialScheds.length > 0 && (
+                                  <span className="text-emerald-400">Paid: ₹{partialPaidSum.toLocaleString()} • <span className="text-amber-300">P.Bal: ₹{partialDueSum.toLocaleString()}</span></span>
+                                )}
+                                {fullOverdueScheds.length > 0 && (
+                                  <span className="text-rose-300">Full Due: ₹{fullDueSum.toLocaleString()}</span>
+                                )}
                               </div>
                             )}
                             {isClosed && (
@@ -374,6 +400,8 @@ export default function Dashboard() {
                           const isSettled = isSettledStatus(week, selectedMember?.status);
                           const collectedAmt = Number(week.collected_amount || 0);
                           const isPartial = !isSettled && (String(week.status || '').trim().toLowerCase() === 'partial' || collectedAmt > 0);
+                          const weekYmd = String(week.scheduled_date || '').split('T')[0].split(' ')[0];
+                          const isOverdueFull = !isSettled && !isPartial && weekYmd && weekYmd <= today;
                           const emiBalance = Math.max(0, Number(week.amount || 0) - collectedAmt);
                           const paidToday = collectedAmt > 0 && toIstYmd(week.approved_at) === today;
                           const paidAtStr = formatIstDateTime(week.approved_at);
@@ -383,6 +411,8 @@ export default function Dashboard() {
                               ? 'bg-emerald-500/5 border-emerald-500/30 ring-1 ring-emerald-500/20'
                               : isPartial
                               ? 'bg-amber-500/5 border-amber-500/40 ring-1 ring-amber-500/20'
+                              : isOverdueFull
+                              ? 'bg-rose-500/5 border-rose-500/30 ring-1 ring-rose-500/20'
                               : 'bg-[#0a0f1c] border-white/5 shadow-inner'
                           }`}>
                             <div className="flex justify-between items-start mb-4">
@@ -403,6 +433,10 @@ export default function Dashboard() {
                                 ) : isPartial ? (
                                   <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[9px] font-black uppercase">
                                     Partial
+                                  </span>
+                                ) : isOverdueFull ? (
+                                  <span className="px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/30 text-[9px] font-black uppercase">
+                                    Full Pending
                                   </span>
                                 ) : (
                                   <FaClock className="text-amber-500/40" />
