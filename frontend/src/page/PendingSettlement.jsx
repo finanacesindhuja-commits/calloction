@@ -8,6 +8,46 @@ import {
 import API_URL, { isLoanAppAvailable, openLoanApp } from '../apiConfig';
 import SuccessCelebrationModal from '../components/SuccessCelebrationModal';
 
+const formatDisplayDate = (value) => {
+  if (!value) return '—';
+  const raw = String(value).trim();
+  const ymd = raw.split('T')[0].split(' ')[0];
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd);
+  if (match) {
+    const [, y, m, d] = match;
+    const utcDate = new Date(Date.UTC(Number(y), Number(m) - 1, Number(d)));
+    return utcDate.toLocaleDateString('en-IN', {
+      timeZone: 'UTC',
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric'
+    });
+  }
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) return raw;
+  return parsed.toLocaleDateString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric'
+  });
+};
+
+const formatDisplayDateTime = (value) => {
+  if (!value) return null;
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return formatDisplayDate(value);
+  return parsed.toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true
+  });
+};
+
 export default function PendingSettlement() {
   const navigate = useNavigate();
   const staffId = localStorage.getItem('staffId');
@@ -352,7 +392,7 @@ export default function PendingSettlement() {
           </span>
           {!searchTerm.trim() && (
             <span className="text-[11px] text-slate-400">
-              Showing all active Partial payment balances automatically — type above to search any member.
+              Showing active Partial balances with due dates & payment dates — old penalty is kept separate below (adjust inside Settle Dues).
             </span>
           )}
         </div>
@@ -365,13 +405,17 @@ export default function PendingSettlement() {
         </div>
       ) : pendingMembers.length > 0 ? (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-          {pendingMembers.map(item => (
+          {pendingMembers.map(item => {
+            const isPartialOnlyMode = !searchTerm.trim();
+            const hasPartial = item.hasPartialPayment || Number(item.partialPaidTotal || 0) > 0;
+            const scheduleRows = Array.isArray(item.schedules) ? item.schedules : [];
+            return (
             <div
               key={item.loanId}
               className="bg-white/5 border border-white/10 hover:border-amber-500/50 rounded-3xl p-5 flex flex-col justify-between transition-all group hover:shadow-2xl hover:shadow-amber-500/10"
             >
               <div>
-                <div className="flex items-center gap-4 mb-4">
+                <div className="flex items-center gap-4 mb-3">
                   <div className="w-14 h-14 rounded-2xl bg-slate-800 flex items-center justify-center overflow-hidden border border-white/10 shrink-0 shadow-lg">
                     {item.memberPhotoUrl ? (
                       <img
@@ -394,22 +438,103 @@ export default function PendingSettlement() {
                       <span className="px-1.5 py-0.5 rounded bg-white/5 text-slate-300 text-[10px] font-mono font-semibold">
                         {item.memberNo}
                       </span>
-                      {(item.hasPartialPayment || Number(item.partialPaidTotal || 0) > 0) && (
+                      {hasPartial && (
                         <span className="px-2 py-0.5 rounded bg-yellow-500/20 text-yellow-300 border border-yellow-500/30 text-[9px] font-black uppercase tracking-wider">
                           Partial
+                        </span>
+                      )}
+                      {item.maxDaysLate > 0 && (
+                        <span className="px-2 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30 text-[9px] font-black uppercase tracking-wider">
+                          {item.maxDaysLate}d Late
                         </span>
                       )}
                     </div>
                     <h3 className="font-bold text-white text-base truncate group-hover:text-amber-400 transition-colors uppercase">
                       {item.memberName}
                     </h3>
-                    <p className="text-[11px] text-slate-400 font-mono">
+                    <p className="text-[11px] text-slate-400 font-mono truncate">
                       Loan #{item.loanId} • <span className="text-amber-300 font-bold uppercase">{item.centerName}</span>
+                    </p>
+                    <p className="text-[10px] text-slate-400 font-mono mt-0.5 truncate">
+                      {item.schemeName ? `${item.schemeName} • ` : ''}
+                      Sanctioned ₹{Number(item.amountSanctioned || 0).toLocaleString()}
+                      {item.mobileNo ? ` • 📱 ${item.mobileNo}` : ''}
                     </p>
                   </div>
                 </div>
 
-                {/* Overdue info pills */}
+                {/* Date Summary Chips */}
+                {(item.oldestDueDate || item.lastPaymentAt) && (
+                  <div className="flex flex-wrap gap-1.5 mb-3 text-[10px]">
+                    {item.oldestDueDate && (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-500/10 border border-rose-500/20 text-rose-200 font-semibold">
+                        <FaCalendarAlt className="text-rose-400" size={10} />
+                        Due Date: {formatDisplayDate(item.oldestDueDate)}
+                        {item.latestDueDate && item.latestDueDate !== item.oldestDueDate
+                          ? ` → ${formatDisplayDate(item.latestDueDate)}`
+                          : ''}
+                      </span>
+                    )}
+                    {item.lastPaymentAt && (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-200 font-semibold">
+                        Paid On: {formatDisplayDateTime(item.lastPaymentAt)}
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {/* Detailed Per-Week Breakdown with Dates */}
+                {scheduleRows.length > 0 && (
+                  <div className="bg-slate-950/60 rounded-2xl p-2.5 border border-white/5 mb-3 space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                    <p className="text-[9px] font-black uppercase tracking-wider text-slate-400 px-1">
+                      Week-wise Due &amp; Partial Breakdown:
+                    </p>
+                    {scheduleRows.map(sch => (
+                      <div
+                        key={sch.id || `${sch.week_number}-${sch.scheduled_date}`}
+                        className="rounded-xl bg-white/[0.03] border border-white/5 px-2.5 py-2 text-[10px] space-y-1"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="font-mono font-black text-amber-300">W{sch.week_number}</span>
+                            <span className="text-slate-300 font-semibold">{formatDisplayDate(sch.scheduled_date)}</span>
+                            {sch.isPartial && (
+                              <span className="px-1.5 py-0.2 rounded bg-yellow-500/20 text-yellow-300 font-black uppercase text-[8px]">
+                                Partial
+                              </span>
+                            )}
+                            {sch.daysLate > 0 && (
+                              <span className="text-rose-400 font-bold">({sch.daysLate}d late)</span>
+                            )}
+                          </div>
+                          <span className="font-mono font-black text-white">
+                            Bal ₹{Number(sch.remEMI || 0).toLocaleString()}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] text-slate-400">
+                          <span>
+                            Bill ₹{Number(sch.billAmount || 0).toLocaleString()} •{' '}
+                            <span className="text-emerald-400 font-bold">
+                              Paid ₹{Number(sch.collectedAmount || 0).toLocaleString()}
+                            </span>
+                            {sch.penalty > 0 && (
+                              <span className="text-yellow-400/90 font-semibold">
+                                {' '}• Fee ₹{Number(sch.penalty).toLocaleString()}
+                              </span>
+                            )}
+                          </span>
+                          {sch.approved_at && (
+                            <span className="text-emerald-300/80 font-mono text-[9px]">
+                              Updated: {formatDisplayDateTime(sch.approved_at)}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Overdue info summary */}
                 <div className="bg-slate-900/60 rounded-2xl p-3 border border-white/5 mb-4 space-y-2">
                   <div className="flex justify-between items-center text-xs">
                     <span className="text-slate-400 font-medium">Pending Weeks:</span>
@@ -424,7 +549,7 @@ export default function PendingSettlement() {
                     )}
                   </div>
 
-                  {(item.hasPartialPayment || Number(item.partialPaidTotal || 0) > 0) && (
+                  {hasPartial && (
                     <>
                       <div className="flex justify-between items-center text-xs">
                         <span className="text-slate-400 font-medium">Scheduled Bill:</span>
@@ -439,22 +564,28 @@ export default function PendingSettlement() {
 
                   <div className="flex justify-between items-center text-xs">
                     <span className="text-slate-400 font-medium">
-                      {(item.hasPartialPayment || Number(item.partialPaidTotal || 0) > 0) ? 'Balance EMI Due:' : 'EMI Arrears:'}
+                      {hasPartial ? 'Partial Balance (EMI Only):' : 'EMI Arrears:'}
                     </span>
-                    <span className="font-mono font-bold text-white">₹{item.pendingEMITotal.toLocaleString()}</span>
+                    <span className="font-mono font-bold text-white">₹{Number(item.pendingEMITotal || 0).toLocaleString()}</span>
                   </div>
 
                   {item.totalPenalty > 0 && (
                     <div className="flex justify-between items-center text-xs">
-                      <span className="text-yellow-400 font-medium">Late Penalty:</span>
-                      <span className="font-mono font-bold text-yellow-400">+ ₹{item.totalPenalty.toLocaleString()}</span>
+                      <span className="text-yellow-400/90 font-medium">
+                        {isPartialOnlyMode ? 'Old Penalty (Not Added):' : 'Late Penalty:'}
+                      </span>
+                      <span className="font-mono font-bold text-yellow-400/90">+ ₹{Number(item.totalPenalty || 0).toLocaleString()}</span>
                     </div>
                   )}
 
                   <div className="pt-2 border-t border-white/5 flex justify-between items-baseline">
-                    <span className="text-[10px] font-black uppercase text-amber-400">Total Pending Due:</span>
-                    <span className={`text-xl font-black font-mono ${item.totalPendingDue > 0 ? 'text-white' : 'text-emerald-400'}`}>
-                      {item.totalPendingDue > 0 ? `₹${item.totalPendingDue.toLocaleString()}` : '₹0 (Clear)'}
+                    <span className="text-[10px] font-black uppercase text-amber-400">
+                      {isPartialOnlyMode ? 'Partial EMI Balance:' : 'Total Pending Due:'}
+                    </span>
+                    <span className={`text-xl font-black font-mono ${(isPartialOnlyMode ? item.pendingEMITotal : item.totalPendingDue) > 0 ? 'text-white' : 'text-emerald-400'}`}>
+                      {isPartialOnlyMode
+                        ? (item.pendingEMITotal > 0 ? `₹${Number(item.pendingEMITotal).toLocaleString()}` : '₹0 (Clear)')
+                        : (item.totalPendingDue > 0 ? `₹${Number(item.totalPendingDue).toLocaleString()}` : '₹0 (Clear)')}
                     </span>
                   </div>
                 </div>
@@ -481,7 +612,8 @@ export default function PendingSettlement() {
                 </button>
               </div>
             </div>
-          ))}
+            );
+          })}
         </div>
       ) : !searchTerm.trim() ? (
         <div className="bg-slate-900/40 border border-dashed border-white/10 rounded-3xl p-16 text-center">
@@ -544,6 +676,32 @@ export default function PendingSettlement() {
                   </span>
                 )}
               </div>
+              {detailData?.loan && (
+                <div className="flex items-center gap-2 flex-wrap text-[11px] mt-2">
+                  <span className="px-2 py-0.5 rounded bg-white/5 text-slate-300 font-mono">
+                    Sanctioned: ₹{Number(detailData.loan.amount_sanctioned || 0).toLocaleString()}
+                  </span>
+                  {(detailData.loan.schemes?.scheme_name || detailData.loan.scheme_name) && (
+                    <span className="px-2 py-0.5 rounded bg-purple-500/10 text-purple-300 border border-purple-500/20 font-semibold">
+                      {detailData.loan.schemes?.scheme_name || detailData.loan.scheme_name}
+                    </span>
+                  )}
+                  <span className="px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 font-mono font-bold">
+                    Total Paid: ₹{Number(detailData.summary?.totalLoanPaid || 0).toLocaleString()}
+                  </span>
+                  {detailData.summary?.oldestDueDate && (
+                    <span className="px-2 py-0.5 rounded bg-rose-500/10 text-rose-300 border border-rose-500/20 font-semibold">
+                      Oldest Due: {formatDisplayDate(detailData.summary.oldestDueDate)}
+                      {detailData.summary?.maxDaysLate > 0 ? ` (${detailData.summary.maxDaysLate}d late)` : ''}
+                    </span>
+                  )}
+                  {detailData.summary?.lastPaymentAt && (
+                    <span className="px-2 py-0.5 rounded bg-amber-500/10 text-amber-200 border border-amber-500/20 font-mono">
+                      Last Paid: {formatDisplayDateTime(detailData.summary.lastPaymentAt)}
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Modal Navigation Tabs */}
@@ -637,8 +795,8 @@ export default function PendingSettlement() {
                                 W{sch.week_number}
                               </div>
                               <div>
-                                <div className="flex items-center gap-2">
-                                  <p className="text-xs font-bold text-white">Date: {sch.scheduled_date}</p>
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <p className="text-xs font-bold text-white">Due: {formatDisplayDate(sch.scheduled_date)}</p>
                                   <span
                                     className={`px-2 py-0.5 rounded text-[9px] font-extrabold uppercase tracking-wider ${
                                       sch.isPaid
@@ -652,17 +810,22 @@ export default function PendingSettlement() {
                                   >
                                     {sch.isPaid ? 'Paid' : sch.status === 'Partial' ? 'Partial' : sch.isPastOrToday ? 'Overdue' : 'Upcoming'}
                                   </span>
-                                </div>
-                                <p className="text-[10px] text-slate-400 mt-0.5">
-                                  EMI: ₹{Number(sch.amount).toLocaleString()}
-                                  {Number(sch.collected_amount || 0) > 0 && (
-                                    <span className="text-emerald-400 font-bold ml-1.5">
-                                      • Collected: ₹{Number(sch.collected_amount).toLocaleString()}
+                                  {!sch.isPaid && sch.daysLate > 0 && (
+                                    <span className="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-300 text-[9px] font-bold">
+                                      {sch.daysLate}d late
                                     </span>
                                   )}
-                                  {!sch.isPaid && Number(sch.collected_amount || 0) > 0 && (
+                                </div>
+                                <p className="text-[10px] text-slate-400 mt-0.5">
+                                  Bill: ₹{Number(sch.amount).toLocaleString()}
+                                  {Number(sch.collectedAmount ?? sch.collected_amount ?? 0) > 0 && (
+                                    <span className="text-emerald-400 font-bold ml-1.5">
+                                      • Paid: ₹{Number(sch.collectedAmount ?? sch.collected_amount ?? 0).toLocaleString()}
+                                    </span>
+                                  )}
+                                  {!sch.isPaid && Number(sch.collectedAmount ?? sch.collected_amount ?? 0) > 0 && (
                                     <span className="text-amber-300 font-bold ml-1.5">
-                                      • Bal: ₹{Number(sch.remEMI || 0).toLocaleString()}
+                                      • Bal EMI: ₹{Number(sch.remEMI || 0).toLocaleString()}
                                     </span>
                                   )}
                                   {sch.penalty > 0 && (
@@ -671,6 +834,12 @@ export default function PendingSettlement() {
                                     </span>
                                   )}
                                 </p>
+                                {(sch.approved_at || sch.approved_by) && (
+                                  <p className="text-[10px] text-emerald-300/80 font-mono mt-0.5">
+                                    {sch.approved_at ? `Updated: ${formatDisplayDateTime(sch.approved_at)}` : ''}
+                                    {sch.approved_by ? ` • By: ${sch.approved_by}` : ''}
+                                  </p>
+                                )}
                               </div>
                             </div>
 
@@ -770,7 +939,12 @@ export default function PendingSettlement() {
                             <div>
                               <p className="text-xs font-bold flex items-center gap-2 flex-wrap">
                                 <span>Week {sch.week_number}</span>
-                                <span className="text-[10px] text-slate-400 font-normal">({sch.scheduled_date})</span>
+                                <span className="text-[10px] text-slate-300 font-semibold">Due: {formatDisplayDate(sch.scheduled_date)}</span>
+                                {sch.daysLate > 0 && (
+                                  <span className="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-300 text-[9px] font-bold">
+                                    {sch.daysLate}d late
+                                  </span>
+                                )}
                                 {(sch.isPartial || Number(sch.collectedAmount ?? sch.collected_amount ?? 0) > 0) && (
                                   <span className="px-1.5 py-0.5 rounded bg-yellow-500/20 text-yellow-300 border border-yellow-500/30 text-[9px] font-black uppercase">
                                     Partial
@@ -779,7 +953,12 @@ export default function PendingSettlement() {
                               </p>
                               {(sch.isPartial || Number(sch.collectedAmount ?? sch.collected_amount ?? 0) > 0) && (
                                 <p className="text-[10px] text-emerald-400 font-bold">
-                                  Bill: ₹{Number(sch.amount).toLocaleString()} • Paid: ₹{Number(sch.collectedAmount ?? sch.collected_amount ?? 0).toLocaleString()} • Bal: ₹{Number(sch.remEMI || 0).toLocaleString()}
+                                  Bill: ₹{Number(sch.amount).toLocaleString()} • Paid: ₹{Number(sch.collectedAmount ?? sch.collected_amount ?? 0).toLocaleString()} • Bal EMI: ₹{Number(sch.remEMI || 0).toLocaleString()}
+                                </p>
+                              )}
+                              {sch.approved_at && (
+                                <p className="text-[10px] text-amber-200/80 font-mono">
+                                  Last Paid: {formatDisplayDateTime(sch.approved_at)}
                                 </p>
                               )}
                               {fullP > 0 && (
@@ -794,10 +973,15 @@ export default function PendingSettlement() {
                             </div>
                           </div>
 
-                          <div className="text-right">
-                            <span className="font-mono font-black text-sm text-white">
+                          <div className="text-right shrink-0">
+                            <span className="font-mono font-black text-sm text-white block">
                               ₹{weekTotal.toLocaleString()}
                             </span>
+                            {fullP > 0 && (
+                              <span className="text-[9px] text-slate-400 font-mono">
+                                EMI Bal ₹{Number(sch.remEMI || 0).toLocaleString()}
+                              </span>
+                            )}
                           </div>
                         </div>
                       );

@@ -168,11 +168,11 @@ export default function Collections() {
     const cleanStatus = String(s.status || '').trim().toLowerCase();
     const isSettled = ['paid', 'received', 'verified', 'foreclosed'].includes(cleanStatus);
     if (isSettled) return false;
-    const isPartial = cleanStatus === 'partial' || Number(s.collected_amount || 0) > 0;
-    return sDate === targetDate || (isPartial && sDate <= targetDate);
+    return sDate === targetDate;
   };
 
-  const memberTargets = {}; // Map to store each member's target info (split EMI + Saving + Partial)
+  const memberTargets = {}; // Map to store each member's target info (day-wise demand + read-only Partial info)
+  const centerPartialMembers = []; // Read-only list of prior/active Partial balances (no old penalty added)
   
   members.forEach((member) => {
     const memberSchedules = schedules.filter(s => 
@@ -206,6 +206,45 @@ export default function Collections() {
       if (split.isSavingPlan) isSavingPlan = true;
       if (s.week_number) weekStrings.push(`Week ${s.week_number}${split.isPartial ? ' (Partial)' : ''}`);
     });
+
+    // Identify prior-date Partial balances purely for visibility (never add to today's target or include old penalties)
+    let prevPartialBalance = 0;
+    let prevPartialPaid = 0;
+    let prevPartialScheduled = 0;
+    const prevPartialDetails = [];
+
+    memberSchedules.forEach(s => {
+      const sDate = String(s.scheduled_date || '').split('T')[0].split(' ')[0];
+      const cleanStatus = String(s.status || '').trim().toLowerCase();
+      const isSettled = ['paid', 'received', 'verified', 'foreclosed'].includes(cleanStatus);
+      const isPartial = cleanStatus === 'partial' || Number(s.collected_amount || 0) > 0;
+      if (!isSettled && isPartial && sDate && sDate < selectedDate) {
+        const split = computeScheduleSplit(s, member);
+        const balOnly = Math.max(0, Number(split.emiDue || 0) + Number(split.savingDue || 0));
+        prevPartialBalance += balOnly;
+        prevPartialPaid += Number(split.collectedSoFar || 0);
+        prevPartialScheduled += Number(split.totalAmount || 0);
+        prevPartialDetails.push({
+          weekNumber: s.week_number,
+          date: sDate,
+          balance: balOnly,
+          paid: Number(split.collectedSoFar || 0),
+          bill: Number(split.totalAmount || 0)
+        });
+      }
+    });
+
+    if (prevPartialBalance > 0 || hasPartial) {
+      centerPartialMembers.push({
+        memberId: member.id,
+        memberName: member.member_name,
+        balance: hasPartial ? (emiDueSum + savingDueSum) : prevPartialBalance,
+        paid: hasPartial ? partialPaid : prevPartialPaid,
+        bill: hasPartial ? scheduledTotal : prevPartialScheduled,
+        details: prevPartialDetails,
+        sameDay: hasPartial
+      });
+    }
     
     memberTargets[member.id] = {
       amount: emiDueSum + savingDueSum,
@@ -215,6 +254,10 @@ export default function Collections() {
       partialPaid,
       hasPartial,
       partialWeeks: partialWeekStrings,
+      prevPartialBalance,
+      prevPartialPaid,
+      prevPartialScheduled,
+      prevPartialDetails,
       isSavingPlan,
       planName: member.scheme_name || (isSavingPlan ? 'Saving Plan' : ''),
       penalty: penaltyAmount,
@@ -531,6 +574,27 @@ export default function Collections() {
           
           {step === 1 && (
             <div className="bg-white/5 border border-white/10 rounded-[2.5rem] overflow-hidden animate-in fade-in slide-in-from-bottom-4 duration-500">
+              {centerPartialMembers.length > 0 && (
+                <div className="px-6 py-3.5 bg-amber-500/10 border-b border-amber-500/20 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-black text-amber-300 uppercase tracking-wider">
+                    <span>Partial Payment Info ({centerPartialMembers.length})</span>
+                    <span className="text-[10px] font-semibold text-amber-200/70 normal-case tracking-normal">
+                      • EMI Balance only (not added to today&apos;s target, no old penalty)
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {centerPartialMembers.map(pm => (
+                      <span
+                        key={pm.memberId}
+                        className="text-[10px] px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-200 border border-amber-500/30 font-mono font-bold"
+                      >
+                        {pm.memberName}: Partial Bal ₹{Number(pm.balance || 0).toLocaleString()}
+                        {pm.details?.length > 0 ? ` (${pm.details.map(d => `W${d.weekNumber || '?'} • ${d.date}`).join(', ')})` : ''}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
               <div className="p-8 border-b border-white/10 bg-slate-900/50">
               <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 md:gap-6 mb-6 md:mb-8">
                 <div className="w-full md:w-auto bg-white/5 md:bg-transparent rounded-2xl md:rounded-none p-4 md:p-0 border border-white/5 md:border-0 text-center md:text-left">
@@ -604,7 +668,12 @@ export default function Collections() {
                                     </span>
                                     {targetInfo.hasPartial && (
                                       <span className="text-[9px] px-2 py-0.5 bg-amber-500/15 text-amber-300 border border-amber-500/30 rounded font-black tracking-wider uppercase">
-                                        Partial Paid: ₹{Number(targetInfo.partialPaid || 0).toLocaleString()}
+                                        Partial • Paid ₹{Number(targetInfo.partialPaid || 0).toLocaleString()} • Bal ₹{Number(targetInfo.amount || 0).toLocaleString()}
+                                      </span>
+                                    )}
+                                    {!targetInfo.hasPartial && targetInfo.prevPartialBalance > 0 && (
+                                      <span className="text-[9px] px-2 py-0.5 bg-amber-500/15 text-amber-300 border border-amber-500/30 rounded font-black tracking-wider uppercase">
+                                        Partial Bal: ₹{Number(targetInfo.prevPartialBalance || 0).toLocaleString()}
                                       </span>
                                     )}
                                     {targetInfo.isSavingPlan && (
@@ -627,6 +696,12 @@ export default function Collections() {
                                     {(targetInfo.hasPartial || targetInfo.partialPaid > 0) && (
                                       <span className="px-2 py-1 bg-amber-500/15 text-amber-300 text-[10px] font-black rounded-lg font-mono border border-amber-500/30">
                                         Bill ₹{Number(targetInfo.scheduledTotal || 0).toLocaleString()} • Paid ₹{Number(targetInfo.partialPaid || 0).toLocaleString()}
+                                      </span>
+                                    )}
+                                    {targetInfo.prevPartialBalance > 0 && (
+                                      <span className="px-2 py-1 bg-amber-500/15 text-amber-300 text-[10px] font-black rounded-lg font-mono border border-amber-500/30">
+                                        Partial: Bill ₹{Number(targetInfo.prevPartialScheduled || 0).toLocaleString()} • Paid ₹{Number(targetInfo.prevPartialPaid || 0).toLocaleString()} • Bal ₹{Number(targetInfo.prevPartialBalance || 0).toLocaleString()}
+                                        {targetInfo.prevPartialDetails?.length > 0 ? ` (${targetInfo.prevPartialDetails.map(d => `W${d.weekNumber || '?'} ${d.date}`).join(', ')})` : ''}
                                       </span>
                                     )}
                                     {targetInfo.isSavingPlan && (

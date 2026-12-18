@@ -1174,7 +1174,7 @@ app.get('/api/stats', cacheMiddleware(15), async (req, res) => {
   }
 });
 
-// GET Centers with Active Collections (includes centers with today's dues OR Partial arrears <= date)
+// GET Centers with Active Collections (strictly scheduled_date === targetDate, just like original day-wise flow)
 app.get('/api/centers', cacheMiddleware(15), async (req, res) => {
   try {
     const { staffId, date } = req.query;
@@ -1194,31 +1194,23 @@ app.get('/api/centers', cacheMiddleware(15), async (req, res) => {
         if (staffCenterIds.length === 0) return [];
       }
 
-      // Fetch schedules due on targetDate OR Partial schedules due on/before targetDate
+      // Strictly fetch unpaid schedules for targetDate ONLY
       let schQuery = supabase
         .from('collection_schedules')
-        .select('center_id, loan_id, scheduled_date, status, collected_amount')
-        .lte('scheduled_date', targetDate)
+        .select('center_id, loan_id, status, collected_amount')
+        .eq('scheduled_date', targetDate)
         .not('status', 'in', '("Paid","Received","Verified","Foreclosed")');
 
       if (staffCenterIds) {
         schQuery = schQuery.in('center_id', staffCenterIds);
       }
 
-      const { data: candidateSchedules, error: schError } = await schQuery;
+      const { data: pendingSchedules, error: schError } = await schQuery;
       if (schError) throw schError;
-
-      const relevantSchedules = (candidateSchedules || []).filter(s => {
-        const cleanStatus = String(s.status || '').trim().toLowerCase();
-        const isPartial = cleanStatus === 'partial' || Number(s.collected_amount || 0) > 0;
-        const sDate = String(s.scheduled_date || '').split('T')[0].split(' ')[0];
-        return sDate === targetDate || (isPartial && sDate <= targetDate);
-      });
-
-      if (relevantSchedules.length === 0) return [];
+      if (!pendingSchedules || pendingSchedules.length === 0) return [];
 
       // Exclude schedules belonging to closed/foreclosed loans
-      const candidateLoanIds = [...new Set(relevantSchedules.map(s => s.loan_id).filter(Boolean))];
+      const candidateLoanIds = [...new Set(pendingSchedules.map(s => s.loan_id).filter(Boolean))];
       const closedLoanIdSet = new Set();
       if (candidateLoanIds.length > 0) {
         const { data: loanRows } = await supabase
@@ -1232,27 +1224,17 @@ app.get('/api/centers', cacheMiddleware(15), async (req, res) => {
         });
       }
 
-      const centerMeta = {};
-      relevantSchedules.forEach(s => {
-        if (!s.center_id) return;
-        if (s.loan_id && closedLoanIdSet.has(s.loan_id)) return;
-        if (!centerMeta[s.center_id]) {
-          centerMeta[s.center_id] = { hasTodaySchedule: false, partialCount: 0 };
-        }
-        const sDate = String(s.scheduled_date || '').split('T')[0].split(' ')[0];
-        const cleanStatus = String(s.status || '').trim().toLowerCase();
-        const isPartial = cleanStatus === 'partial' || Number(s.collected_amount || 0) > 0;
-        if (sDate === targetDate) centerMeta[s.center_id].hasTodaySchedule = true;
-        if (isPartial) centerMeta[s.center_id].partialCount += 1;
-      });
-
-      const centerIds = Object.keys(centerMeta).map(Number);
-      if (centerIds.length === 0) return [];
+      const activeCenterIds = [...new Set(
+        pendingSchedules
+          .filter(s => s.center_id && (!s.loan_id || !closedLoanIdSet.has(s.loan_id)))
+          .map(s => s.center_id)
+      )];
+      if (activeCenterIds.length === 0) return [];
 
       let centerQuery = supabase
         .from('centers')
         .select('*')
-        .in('id', centerIds)
+        .in('id', activeCenterIds)
         .order('name', { ascending: true });
 
       if (staffId) {
@@ -1262,10 +1244,28 @@ app.get('/api/centers', cacheMiddleware(15), async (req, res) => {
       const { data: centers, error: centerError } = await centerQuery;
       if (centerError) throw centerError;
 
+      // Count any Partial schedules inside these today-active centers (informational only)
+      const { data: partialRows } = await supabase
+        .from('collection_schedules')
+        .select('center_id, loan_id, status, collected_amount')
+        .in('center_id', activeCenterIds)
+        .lte('scheduled_date', targetDate)
+        .not('status', 'in', '("Paid","Received","Verified","Foreclosed")')
+        .or('status.ilike.%partial%,collected_amount.gt.0');
+
+      const partialCountMap = {};
+      (partialRows || []).forEach(p => {
+        if (!p.center_id) return;
+        const cleanStatus = String(p.status || '').trim().toLowerCase();
+        if (cleanStatus === 'partial' || Number(p.collected_amount || 0) > 0) {
+          partialCountMap[p.center_id] = (partialCountMap[p.center_id] || 0) + 1;
+        }
+      });
+
       return (centers || []).map(c => ({
         ...c,
-        hasTodaySchedule: Boolean(centerMeta[c.id]?.hasTodaySchedule),
-        partialCount: centerMeta[c.id]?.partialCount || 0
+        hasTodaySchedule: true,
+        partialCount: partialCountMap[c.id] || 0
       }));
     });
     
@@ -2280,25 +2280,44 @@ app.post('/api/foreclosures/:loanId/verify', async (req, res) => {
 // ============================================================
 // PENDING ARREARS SETTLEMENT ENDPOINTS
 // ============================================================
-const summarizePendingLoanSchedules = (loan, pendingSchedules) => {
+const getDaysLateFromDate = (scheduledDate, todayStr) => {
+  const cleanDate = String(scheduledDate || '').split('T')[0].split(' ')[0];
+  if (!cleanDate) return 0;
+  const diffDays = Math.floor((new Date(todayStr) - new Date(cleanDate)) / (1000 * 60 * 60 * 24));
+  return diffDays > 0 ? diffDays : 0;
+};
+
+const summarizePendingLoanSchedules = (loan, pendingSchedules, todayStr = getTodayIST()) => {
   let scheduledEMITotal = 0;
   let partialPaidTotal = 0;
   let pendingEMITotal = 0;
   let totalPenalty = 0;
+  let maxDaysLate = 0;
+  let oldestDueDate = null;
+  let latestDueDate = null;
+  let lastPaymentAt = null;
   const weeks = [];
   const partialWeeks = [];
 
-  (pendingSchedules || []).forEach(s => {
+  const detailedSchedules = (pendingSchedules || []).map(s => {
     const penalty = getPenalty(s.scheduled_date, s.status);
     const schedBill = Number(s.amount) || 0;
     const collectedAmt = Number(s.collected_amount) || 0;
     const remEMI = Math.max(0, schedBill - collectedAmt);
     const isPartial = String(s.status || '').trim().toLowerCase() === 'partial' || collectedAmt > 0;
+    const schedDateStr = String(s.scheduled_date || '').split('T')[0].split(' ')[0];
+    const daysLate = getDaysLateFromDate(schedDateStr, todayStr);
 
     scheduledEMITotal += schedBill;
     partialPaidTotal += collectedAmt;
     pendingEMITotal += remEMI;
     totalPenalty += penalty;
+    if (daysLate > maxDaysLate) maxDaysLate = daysLate;
+    if (schedDateStr && (!oldestDueDate || schedDateStr < oldestDueDate)) oldestDueDate = schedDateStr;
+    if (schedDateStr && (!latestDueDate || schedDateStr > latestDueDate)) latestDueDate = schedDateStr;
+    if (collectedAmt > 0 && s.approved_at && (!lastPaymentAt || new Date(s.approved_at) > new Date(lastPaymentAt))) {
+      lastPaymentAt = s.approved_at;
+    }
 
     if (s.week_number && !weeks.includes(s.week_number)) {
       weeks.push(s.week_number);
@@ -2306,9 +2325,24 @@ const summarizePendingLoanSchedules = (loan, pendingSchedules) => {
     if (isPartial && s.week_number && !partialWeeks.includes(s.week_number)) {
       partialWeeks.push(s.week_number);
     }
+
+    return {
+      id: s.id,
+      week_number: s.week_number,
+      scheduled_date: schedDateStr,
+      status: s.status,
+      isPartial,
+      daysLate,
+      billAmount: schedBill,
+      collectedAmount: collectedAmt,
+      remEMI,
+      penalty,
+      totalDue: remEMI + penalty,
+      approved_at: s.approved_at || null
+    };
   });
 
-  const hasPartialPayment = partialPaidTotal > 0 || (pendingSchedules || []).some(s => String(s.status || '').trim().toLowerCase() === 'partial');
+  const hasPartialPayment = partialPaidTotal > 0 || detailedSchedules.some(s => s.isPartial);
 
   return {
     loanId: loan.id,
@@ -2320,16 +2354,22 @@ const summarizePendingLoanSchedules = (loan, pendingSchedules) => {
     centerId: loan.center_id,
     mobileNo: loan.mobile_no || loan.nominee_mobile || '',
     amountSanctioned: loan.amount_sanctioned,
-    pendingWeeksCount: (pendingSchedules || []).length,
+    schemeName: loan.scheme_name || '',
+    isSavingPlan: Boolean(loan.is_saving_plan),
+    pendingWeeksCount: detailedSchedules.length,
     weeks: weeks.sort((a, b) => a - b),
     partialWeeks: partialWeeks.sort((a, b) => a - b),
     hasPartialPayment,
+    oldestDueDate,
+    latestDueDate,
+    lastPaymentAt,
+    maxDaysLate,
     scheduledEMITotal,
     partialPaidTotal,
     pendingEMITotal,
     totalPenalty,
     totalPendingDue: pendingEMITotal + totalPenalty,
-    schedules: pendingSchedules || []
+    schedules: detailedSchedules
   };
 };
 
@@ -2347,7 +2387,7 @@ app.get('/api/pending-settlement/members', async (req, res) => {
 
       const { data: allLoans, error: loansErr } = await supabase
         .from('loans')
-        .select('id, member_id, member_name, mobile_no, nominee_mobile, amount_sanctioned, center_id, status, member_photo_url, centers(name), members(id, member_no)')
+        .select('id, member_id, member_name, mobile_no, nominee_mobile, amount_sanctioned, scheme_name, is_saving_plan, center_id, status, member_photo_url, centers(name), members(id, member_no)')
         .in('status', ['DISBURSED', 'ACTIVE', 'CREDITED', 'SANCTIONED', 'ARCHIVED']);
 
       if (loansErr) throw loansErr;
@@ -2387,7 +2427,7 @@ app.get('/api/pending-settlement/members', async (req, res) => {
       let results = matchedLoans.map(loan => {
         const schs = schMap[loan.id] || [];
         const pendingSchs = schs.filter(s => s.scheduled_date <= today && !isScheduleSettledStatus(s.status));
-        return summarizePendingLoanSchedules(loan, pendingSchs);
+        return summarizePendingLoanSchedules(loan, pendingSchs, today);
       });
 
       if (onlyPartialFlag) {
@@ -2406,7 +2446,7 @@ app.get('/api/pending-settlement/members', async (req, res) => {
     // CASE B: Default / Filtered View — Fetch pending or partial schedules due on or before today
     let schQuery = supabase
       .from('collection_schedules')
-      .select('id, loan_id, member_id, member_name, week_number, amount, collected_amount, scheduled_date, status, center_id')
+      .select('id, loan_id, member_id, member_name, week_number, amount, collected_amount, scheduled_date, approved_at, status, center_id')
       .lte('scheduled_date', today)
       .not('status', 'in', '("Paid","Received","Verified","Foreclosed")')
       .order('scheduled_date', { ascending: true });
@@ -2453,13 +2493,13 @@ app.get('/api/pending-settlement/members', async (req, res) => {
     // Fetch loan & member details (exclude closed/inactive loans)
     const { data: loansData, error: loansErr } = await supabase
       .from('loans')
-      .select('id, member_id, member_name, mobile_no, nominee_mobile, amount_sanctioned, center_id, status, member_photo_url, centers(name), members(id, member_no)')
+      .select('id, member_id, member_name, mobile_no, nominee_mobile, amount_sanctioned, scheme_name, is_saving_plan, center_id, status, member_photo_url, centers(name), members(id, member_no)')
       .in('id', loanIds)
       .in('status', ['DISBURSED', 'ACTIVE', 'CREDITED', 'SANCTIONED', 'ARCHIVED']);
 
     if (loansErr) throw loansErr;
 
-    let result = (loansData || []).map(loan => summarizePendingLoanSchedules(loan, loanGroupMap[loan.id] || []));
+    let result = (loansData || []).map(loan => summarizePendingLoanSchedules(loan, loanGroupMap[loan.id] || [], today));
     if (onlyPartialFlag) {
       result = result.filter(r => r.hasPartialPayment && r.pendingWeeksCount > 0);
     }
@@ -2504,10 +2544,12 @@ app.get('/api/pending-settlement/loan/:loanId', async (req, res) => {
       const isPartial = !isPaid && (String(s.status || '').trim().toLowerCase() === 'partial' || collectedAmt > 0);
       const remEMI = Math.max(0, Number(s.amount) - collectedAmt);
       const totalDue = remEMI + penalty;
+      const daysLate = isPaid ? 0 : getDaysLateFromDate(s.scheduled_date, today);
 
       return {
         ...s,
         penalty,
+        daysLate,
         isPastOrToday,
         isPaid,
         isPartial,
@@ -2524,13 +2566,27 @@ app.get('/api/pending-settlement/loan/:loanId', async (req, res) => {
     let partialPaidTotal = 0;
     let pendingEMITotal = 0;
     let totalPenalty = 0;
+    let totalLoanPaid = 0;
+    let maxDaysLate = 0;
+    let oldestDueDate = null;
+    let lastPaymentAt = null;
     const partialWeeks = [];
+
+    formattedSchedules.forEach(s => {
+      totalLoanPaid += s.collectedAmount;
+      if (s.collectedAmount > 0 && s.approved_at && (!lastPaymentAt || new Date(s.approved_at) > new Date(lastPaymentAt))) {
+        lastPaymentAt = s.approved_at;
+      }
+    });
 
     pendingSchedules.forEach(s => {
       scheduledEMITotal += Number(s.amount) || 0;
       partialPaidTotal += s.collectedAmount;
       pendingEMITotal += s.remEMI;
       totalPenalty += s.penalty;
+      if (s.daysLate > maxDaysLate) maxDaysLate = s.daysLate;
+      const dStr = String(s.scheduled_date || '').split('T')[0].split(' ')[0];
+      if (dStr && (!oldestDueDate || dStr < oldestDueDate)) oldestDueDate = dStr;
       if (s.isPartial && s.week_number) partialWeeks.push(s.week_number);
     });
 
@@ -2540,9 +2596,14 @@ app.get('/api/pending-settlement/loan/:loanId', async (req, res) => {
       pendingSchedules,
       summary: {
         totalSchedules: formattedSchedules.length,
+        paidCount: formattedSchedules.filter(s => s.isPaid).length,
         pendingCount: pendingSchedules.length,
         hasPartialPayment: partialPaidTotal > 0 || pendingSchedules.some(s => s.isPartial),
         partialWeeks,
+        oldestDueDate,
+        lastPaymentAt,
+        maxDaysLate,
+        totalLoanPaid,
         scheduledEMITotal,
         partialPaidTotal,
         pendingEMITotal,
