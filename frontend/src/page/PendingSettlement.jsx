@@ -40,12 +40,6 @@ export default function PendingSettlement() {
 
   // ─── Core fetch function (no hooks dependency issues) ───────────────────────
   const doFetch = async (search) => {
-    if (!search || !search.trim()) {
-      setPendingMembers([]);
-      setLoading(false);
-      return;
-    }
-
     // Cancel any previous in-flight request
     if (abortRef.current) abortRef.current.abort();
     abortRef.current = new AbortController();
@@ -53,7 +47,9 @@ export default function PendingSettlement() {
 
     setLoading(true);
     try {
-      const url = `${API_URL}/api/pending-settlement/members?search=${encodeURIComponent(search.trim())}`;
+      const url = search && search.trim()
+        ? `${API_URL}/api/pending-settlement/members?search=${encodeURIComponent(search.trim())}`
+        : `${API_URL}/api/pending-settlement/members?onlyPartial=true`;
       const res = await fetch(url, { signal });
       if (res.ok) {
         const data = await res.json();
@@ -67,22 +63,23 @@ export default function PendingSettlement() {
     }
   };
 
-  // Full member list hidden by default — only fetched when user types in search
+  // On initial load, automatically display members with Partial balances so partial amounts are immediately visible
   useEffect(() => {
-    // Initial load: keep empty
+    doFetch('');
+    return () => {
+      if (debounceRef.current) clearTimeout(debounceRef.current);
+      if (abortRef.current) abortRef.current.abort();
+    };
   }, []);
 
   const handleSearchChange = (val) => {
     setSearchTerm(val);
+    if (debounceRef.current) clearTimeout(debounceRef.current);
     if (!val || !val.trim()) {
-      if (debounceRef.current) clearTimeout(debounceRef.current);
-      if (abortRef.current) abortRef.current.abort();
-      setPendingMembers([]);
-      setLoading(false);
+      doFetch('');
       return;
     }
     // Debounce: wait 350ms after last keystroke — prevents race conditions
-    if (debounceRef.current) clearTimeout(debounceRef.current);
     debounceRef.current = setTimeout(() => {
       doFetch(val.trim());
     }, 350);
@@ -90,8 +87,7 @@ export default function PendingSettlement() {
 
   // Keep old name working for post-payment refresh
   const fetchPendingMembers = (search) => {
-    if (search && search.trim()) doFetch(search.trim());
-    else if (searchTerm && searchTerm.trim()) doFetch(searchTerm.trim());
+    doFetch(search && search.trim() ? search.trim() : (searchTerm && searchTerm.trim() ? searchTerm.trim() : ''));
   };
 
   const handleOpenSettlement = async (loanId) => {
@@ -179,20 +175,26 @@ export default function PendingSettlement() {
     setAmountPaid(total > 0 ? String(total) : '');
   };
 
-  // Calculate selected total due with percentage breakdown
+  // Calculate selected total due with percentage & partial breakdown
   const calculateSelectedTotal = () => {
-    if (!detailData) return { emiTotal: 0, penaltyTotal: 0, waivedPenalty: 0, netPenalty: 0, grandTotal: 0 };
+    if (!detailData) return { billTotal: 0, partialPaidTotal: 0, emiTotal: 0, penaltyTotal: 0, waivedPenalty: 0, netPenalty: 0, grandTotal: 0 };
     const numPct = Math.min(100, Math.max(0, Number(waiverPercentage) || 0));
     const selected = (detailData.pendingSchedules || []).filter(s => selectedScheduleIds.includes(s.id));
+    let billTotal = 0;
+    let partialPaidTotal = 0;
     let emiTotal = 0;
     let penaltyTotal = 0;
     selected.forEach(s => {
+      billTotal += (Number(s.amount) || 0);
+      partialPaidTotal += (Number(s.collectedAmount ?? s.collected_amount) || 0);
       emiTotal += (s.remEMI || 0);
       penaltyTotal += (s.penalty || 0);
     });
     const waivedPenalty = Math.round((penaltyTotal * numPct) / 100);
     const netPenalty = Math.max(0, penaltyTotal - waivedPenalty);
     return {
+      billTotal,
+      partialPaidTotal,
       emiTotal,
       penaltyTotal,
       waivedPenalty,
@@ -265,6 +267,7 @@ export default function PendingSettlement() {
 
       const data = await res.json();
       if (res.ok && data.success) {
+        window.dispatchEvent(new Event('collectionSubmitted'));
         handleCloseModal();
         fetchPendingMembers(searchTerm);
 
@@ -341,6 +344,18 @@ export default function PendingSettlement() {
             </button>
           )}
         </div>
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-amber-500/10 border border-amber-500/25 text-amber-300 font-bold">
+            {searchTerm.trim()
+              ? `Search Results for "${searchTerm.trim()}" (${pendingMembers.length})`
+              : `Partial Balances Pending (${pendingMembers.length})`}
+          </span>
+          {!searchTerm.trim() && (
+            <span className="text-[11px] text-slate-400">
+              Showing all active Partial payment balances automatically — type above to search any member.
+            </span>
+          )}
+        </div>
       </div>
 
       {/* Member Cards List */}
@@ -379,6 +394,11 @@ export default function PendingSettlement() {
                       <span className="px-1.5 py-0.5 rounded bg-white/5 text-slate-300 text-[10px] font-mono font-semibold">
                         {item.memberNo}
                       </span>
+                      {(item.hasPartialPayment || Number(item.partialPaidTotal || 0) > 0) && (
+                        <span className="px-2 py-0.5 rounded bg-yellow-500/20 text-yellow-300 border border-yellow-500/30 text-[9px] font-black uppercase tracking-wider">
+                          Partial
+                        </span>
+                      )}
                     </div>
                     <h3 className="font-bold text-white text-base truncate group-hover:text-amber-400 transition-colors uppercase">
                       {item.memberName}
@@ -395,7 +415,7 @@ export default function PendingSettlement() {
                     <span className="text-slate-400 font-medium">Pending Weeks:</span>
                     {item.pendingWeeksCount > 0 ? (
                       <span className="px-2 py-0.5 rounded-md bg-red-500/10 text-red-400 font-bold text-[11px]">
-                        {item.pendingWeeksCount} wks ({item.weeks.map(w => `W${w}`).join(', ')})
+                        {item.pendingWeeksCount} wks ({item.weeks.map(w => (item.partialWeeks?.includes(w) ? `W${w} Partial` : `W${w}`)).join(', ')})
                       </span>
                     ) : (
                       <span className="px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-400 font-bold text-[11px]">
@@ -404,8 +424,23 @@ export default function PendingSettlement() {
                     )}
                   </div>
 
+                  {(item.hasPartialPayment || Number(item.partialPaidTotal || 0) > 0) && (
+                    <>
+                      <div className="flex justify-between items-center text-xs">
+                        <span className="text-slate-400 font-medium">Scheduled Bill:</span>
+                        <span className="font-mono font-bold text-slate-300">₹{Number(item.scheduledEMITotal || 0).toLocaleString()}</span>
+                      </div>
+                      <div className="flex justify-between items-center text-xs">
+                        <span className="text-emerald-400 font-medium">Partial Paid:</span>
+                        <span className="font-mono font-bold text-emerald-400">-₹{Number(item.partialPaidTotal || 0).toLocaleString()}</span>
+                      </div>
+                    </>
+                  )}
+
                   <div className="flex justify-between items-center text-xs">
-                    <span className="text-slate-400 font-medium">EMI Arrears:</span>
+                    <span className="text-slate-400 font-medium">
+                      {(item.hasPartialPayment || Number(item.partialPaidTotal || 0) > 0) ? 'Balance EMI Due:' : 'EMI Arrears:'}
+                    </span>
                     <span className="font-mono font-bold text-white">₹{item.pendingEMITotal.toLocaleString()}</span>
                   </div>
 
@@ -451,15 +486,12 @@ export default function PendingSettlement() {
       ) : !searchTerm.trim() ? (
         <div className="bg-slate-900/40 border border-dashed border-white/10 rounded-3xl p-16 text-center">
           <div className="w-16 h-16 rounded-2xl bg-amber-500/10 border border-amber-500/20 text-amber-400 flex items-center justify-center mx-auto mb-4 text-2xl shadow-lg">
-            <FaSearch />
+            <FaCheckCircle />
           </div>
-          <h3 className="text-xl font-bold text-white mb-2">Search Member to Settle Arrears</h3>
+          <h3 className="text-xl font-bold text-white mb-2">No Pending Partial Balances</h3>
           <p className="text-xs text-slate-400 max-w-md mx-auto mb-4">
-            Type Member ID, Member No (e.g. LN-973153), Name or Loan ID in the search box above to view details, collection history, and settle dues.
+            There are no partial balances pending right now. Type Member ID, Member No (e.g. LN-973153), Name or Loan ID in the search box above to settle any overdue arrears.
           </p>
-          <div className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-white/5 border border-white/10 text-xs text-slate-400">
-            <span>💡 Try:</span> Type <span className="font-mono text-amber-400 font-bold">LN-973153</span>, <span className="font-mono text-amber-400 font-bold">LN-370408</span> or member name
-          </div>
         </div>
       ) : (
         <div className="bg-slate-900/50 border border-dashed border-white/10 rounded-3xl p-16 text-center">
@@ -628,6 +660,11 @@ export default function PendingSettlement() {
                                       • Collected: ₹{Number(sch.collected_amount).toLocaleString()}
                                     </span>
                                   )}
+                                  {!sch.isPaid && Number(sch.collected_amount || 0) > 0 && (
+                                    <span className="text-amber-300 font-bold ml-1.5">
+                                      • Bal: ₹{Number(sch.remEMI || 0).toLocaleString()}
+                                    </span>
+                                  )}
                                   {sch.penalty > 0 && (
                                     <span className="text-yellow-400 font-bold ml-1.5">
                                       • Late Fee: +₹{sch.penalty}
@@ -731,9 +768,20 @@ export default function PendingSettlement() {
                               {isChecked && <FaCheck size={10} />}
                             </div>
                             <div>
-                              <p className="text-xs font-bold">
-                                Week {sch.week_number} <span className="text-[10px] text-slate-400 font-normal">({sch.scheduled_date})</span>
+                              <p className="text-xs font-bold flex items-center gap-2 flex-wrap">
+                                <span>Week {sch.week_number}</span>
+                                <span className="text-[10px] text-slate-400 font-normal">({sch.scheduled_date})</span>
+                                {(sch.isPartial || Number(sch.collectedAmount ?? sch.collected_amount ?? 0) > 0) && (
+                                  <span className="px-1.5 py-0.5 rounded bg-yellow-500/20 text-yellow-300 border border-yellow-500/30 text-[9px] font-black uppercase">
+                                    Partial
+                                  </span>
+                                )}
                               </p>
+                              {(sch.isPartial || Number(sch.collectedAmount ?? sch.collected_amount ?? 0) > 0) && (
+                                <p className="text-[10px] text-emerald-400 font-bold">
+                                  Bill: ₹{Number(sch.amount).toLocaleString()} • Paid: ₹{Number(sch.collectedAmount ?? sch.collected_amount ?? 0).toLocaleString()} • Bal: ₹{Number(sch.remEMI || 0).toLocaleString()}
+                                </p>
+                              )}
                               {fullP > 0 && (
                                 <p className="text-[10px] text-yellow-400 font-bold">
                                   {waiverPct > 0 ? (
@@ -832,6 +880,22 @@ export default function PendingSettlement() {
 
                 {/* Amount Paid Input & Target */}
                 <div className="bg-slate-900/90 rounded-2xl p-5 border border-white/10 space-y-3">
+                  {totals.partialPaidTotal > 0 && (
+                    <div className="bg-black/30 rounded-xl p-2.5 border border-white/5 grid grid-cols-3 gap-2 text-center text-xs">
+                      <div>
+                        <p className="text-[10px] text-slate-400 font-medium">Scheduled Bill</p>
+                        <p className="font-mono font-bold text-slate-300 mt-0.5">₹{totals.billTotal.toLocaleString()}</p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] text-emerald-400 font-medium">Partial Paid</p>
+                        <p className="font-mono font-bold text-emerald-400 mt-0.5">-₹{totals.partialPaidTotal.toLocaleString()}</p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] text-amber-300 font-medium">Balance EMI</p>
+                        <p className="font-mono font-bold text-white mt-0.5">₹{totals.emiTotal.toLocaleString()}</p>
+                      </div>
+                    </div>
+                  )}
                   <div className="flex justify-between items-center text-xs">
                     <span className="text-slate-400 font-bold">Selected Target Dues:</span>
                     <span className="font-mono font-bold text-white text-sm">₹{targetTotal.toLocaleString()}</span>

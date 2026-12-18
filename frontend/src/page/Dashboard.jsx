@@ -16,7 +16,8 @@ export default function Dashboard() {
   const [closedLoanIds, setClosedLoanIds] = useState(new Set()); // track CLOSED loans
 
   const apiUrl = API_URL;
-  const today = new Date().toISOString().split('T')[0];
+  const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+  const isSettledStatus = (status) => ['paid', 'received', 'verified', 'foreclosed'].includes(String(status || '').trim().toLowerCase());
 
   useEffect(() => {
     fetchCenters();
@@ -61,7 +62,11 @@ export default function Dashboard() {
       if (res.ok) {
         const responseData = await res.json();
         // Refresh data locally
-        const updatedSchedules = billData.schedules.map(s => s.id === scheduleId ? { ...s, status: 'Paid' } : s);
+        const updatedSchedules = billData.schedules.map(s => s.id === scheduleId ? {
+          ...s,
+          status: responseData.status || 'Paid',
+          collected_amount: responseData.collected_amount ?? s.collected_amount
+        } : s);
         setBillData(prev => ({
           ...prev,
           schedules: updatedSchedules
@@ -207,6 +212,9 @@ export default function Dashboard() {
                         const mSchedules = memberSchedules[String(member.id)] || memberSchedules[`name_${member.member_name?.trim().toLowerCase()}`] || [];
                         // ✅ CLOSED = only when DB loan status is 'CLOSED' (all EMIs paid & verified by backend)
                         const isClosed = member.status === 'CLOSED' || closedLoanIds.has(member.id);
+                        const partialScheds = mSchedules.filter(s => !isSettledStatus(s.status) && (String(s.status || '').trim().toLowerCase() === 'partial' || Number(s.collected_amount || 0) > 0));
+                        const partialPaidSum = partialScheds.reduce((sum, s) => sum + Number(s.collected_amount || 0), 0);
+                        const partialDueSum = partialScheds.reduce((sum, s) => sum + Math.max(0, Number(s.amount || 0) + (Number(s.penalty) || 0) - Number(s.collected_amount || 0)), 0);
 
                         return (
                           <button 
@@ -215,6 +223,8 @@ export default function Dashboard() {
                             className={`group border p-6 rounded-3xl text-left transition-all ${
                               isClosed
                                 ? 'bg-yellow-500/5 border-yellow-500/20 cursor-default opacity-80'
+                                : partialScheds.length > 0
+                                ? 'bg-amber-500/5 border-amber-500/30 hover:border-amber-400/60 hover:bg-amber-500/10'
                                 : 'bg-slate-800/40 border-white/5 hover:border-indigo-500/50 hover:bg-indigo-600/5'
                             }`}
                           >
@@ -233,6 +243,10 @@ export default function Dashboard() {
                                 <div className="flex items-center gap-1.5 text-[10px] font-black text-yellow-400 uppercase bg-yellow-500/10 border border-yellow-500/20 px-3 py-1 rounded-lg">
                                   <FaTrophy size={10} /> CLOSED
                                 </div>
+                              ) : partialScheds.length > 0 ? (
+                                <div className="text-[10px] font-black text-amber-300 uppercase bg-amber-500/15 border border-amber-500/30 px-2.5 py-1 rounded-lg">
+                                  Partial ({partialScheds.length})
+                                </div>
                               ) : (
                                 <div className="text-[10px] font-black text-emerald-400 uppercase bg-emerald-500/10 px-2 py-1 rounded-lg">Active</div>
                               )}
@@ -245,6 +259,12 @@ export default function Dashboard() {
                               <span className="text-slate-500">Fixed Week:</span>
                               <span className="font-black text-white">₹{(mSchedules[0]?.amount || 0)}</span>
                             </div>
+                            {!isClosed && partialScheds.length > 0 && (
+                              <div className="mt-2.5 pt-2.5 border-t border-amber-500/15 flex justify-between items-center text-[11px] font-bold">
+                                <span className="text-emerald-400">Paid: ₹{partialPaidSum.toLocaleString()}</span>
+                                <span className="text-amber-300">Bal: ₹{partialDueSum.toLocaleString()}</span>
+                              </div>
+                            )}
                             {isClosed && (
                               <div className="mt-3 flex items-center gap-2 text-[10px] font-black text-yellow-500/70 uppercase tracking-widest">
                                 <FaTrophy size={10} /> Loan Fully Repaid
@@ -284,27 +304,54 @@ export default function Dashboard() {
                       {/* Repayment Grid - ALL WEEKS (No date filter) */}
                       <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-6">
                         {((memberSchedules[String(selectedMember.id)] || memberSchedules[`name_${selectedMember.member_name?.trim().toLowerCase()}`]) || [])
-                          .map((week, idx) => (
-                          <div key={week.id} className={`p-6 rounded-3xl border transition-all ${week.status === 'Paid' ? 'bg-emerald-500/5 border-emerald-500/30 ring-1 ring-emerald-500/20' : 'bg-[#0a0f1c] border-white/5 shadow-inner'}`}>
+                          .map((week, idx) => {
+                          const isSettled = isSettledStatus(week.status);
+                          const collectedAmt = Number(week.collected_amount || 0);
+                          const isPartial = !isSettled && (String(week.status || '').trim().toLowerCase() === 'partial' || collectedAmt > 0);
+                          const remainingDue = Math.max(0, Number(week.amount || 0) + (Number(week.penalty) || 0) - collectedAmt);
+                          return (
+                          <div key={week.id} className={`p-6 rounded-3xl border transition-all ${
+                            isSettled
+                              ? 'bg-emerald-500/5 border-emerald-500/30 ring-1 ring-emerald-500/20'
+                              : isPartial
+                              ? 'bg-amber-500/5 border-amber-500/40 ring-1 ring-amber-500/20'
+                              : 'bg-[#0a0f1c] border-white/5 shadow-inner'
+                          }`}>
                             <div className="flex justify-between items-start mb-4">
                               <div>
-                                <p className="text-[9px] font-black text-slate-500 uppercase tracking-widest mb-1">Week {idx + 1}</p>
+                                <p className="text-[9px] font-black text-slate-500 uppercase tracking-widest mb-1">
+                                  Week {week.week_number || idx + 1}
+                                </p>
                                 <p className="text-[10px] text-blue-400 font-medium font-mono">{week.scheduled_date}</p>
                               </div>
-                              {week.status === 'Paid' ? (
+                              {isSettled ? (
                                 <FaCheckCircle className="text-emerald-400 shadow-emerald-500/50" />
+                              ) : isPartial ? (
+                                <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[9px] font-black uppercase">
+                                  Partial
+                                </span>
                               ) : (
                                 <FaClock className="text-amber-500/40" />
                               )}
                             </div>
                             <div className="mb-6">
-                              <p className="text-[10px] text-slate-500 uppercase font-black mb-1">Remaining Due</p>
-                              <h4 className="text-2xl font-black text-white tracking-tighter">₹{(Number(week.amount || 0) + (Number(week.penalty) || 0) - Number(week.collected_amount || 0)).toLocaleString()}</h4>
+                              <p className="text-[10px] text-slate-500 uppercase font-black mb-1">
+                                {isSettled ? 'Collected' : isPartial ? 'Partial Balance Due' : 'Remaining Due'}
+                              </p>
+                              <h4 className="text-2xl font-black text-white tracking-tighter">
+                                ₹{(isSettled ? (collectedAmt || Number(week.amount || 0)) : remainingDue).toLocaleString()}
+                              </h4>
+                              {isPartial && (
+                                <div className="mt-1.5 flex items-center justify-between text-[10px] font-bold">
+                                  <span className="text-slate-400">Bill: ₹{Number(week.amount || 0).toLocaleString()}</span>
+                                  <span className="text-emerald-400">Paid: ₹{collectedAmt.toLocaleString()}</span>
+                                </div>
+                              )}
                             </div>
                             
-                            {week.status === 'Paid' ? (
+                            {isSettled ? (
                               <button disabled className="w-full py-3 bg-slate-900 text-slate-500 rounded-2xl text-[10px] font-black uppercase border border-white/5 flex items-center justify-center gap-2 cursor-not-allowed pointer-events-none opacity-60">
-                                <FaLock className="text-slate-600" /> LOCKED
+                                <FaLock className="text-slate-600" /> {week.status === 'Received' ? 'RECEIVED' : 'LOCKED'}
                               </button>
                             ) : (
                               <button 
@@ -312,11 +359,12 @@ export default function Dashboard() {
                                 disabled={processing}
                                 className="w-full py-3 bg-indigo-600 hover:bg-indigo-500 text-white rounded-2xl text-[10px] font-black uppercase shadow-lg shadow-indigo-600/20 transition-all flex items-center justify-center gap-2 active:scale-95"
                               >
-                                {processing ? 'Wait...' : <><FaFingerprint /> Record Paid</>}
+                                {processing ? 'Wait...' : <><FaFingerprint /> {isPartial ? 'Clear Remaining' : 'Record Paid'}</>}
                               </button>
                             )}
                           </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     </div>
                   </div>

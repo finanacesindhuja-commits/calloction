@@ -4,9 +4,10 @@ import API_URL, { LOAN_APP_URL } from '../apiConfig';
 import SuccessCelebrationModal from '../components/SuccessCelebrationModal';
 
 export default function Collections() {
+  const getTodayIST = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
   const [centers, setCenters] = useState([]);
   const [selectedCenter, setSelectedCenter] = useState('');
-  const [selectedDate, setSelectedDate] = useState(new Date().toISOString().split('T')[0]);
+  const [selectedDate, setSelectedDate] = useState(getTodayIST);
   const [members, setMembers] = useState([]);
   const [schedules, setSchedules] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -146,9 +147,15 @@ export default function Collections() {
 
     const emiDue = Math.max(0, emiPlusPenaltyTarget - emiCollected);
     const savingDue = Math.max(0, schedSavingTarget - savingCollected);
+    const cleanStatus = String(s.status || '').trim().toLowerCase();
+    const isSettled = ['paid', 'received', 'verified', 'foreclosed'].includes(cleanStatus);
+    const isPartial = !isSettled && (cleanStatus === 'partial' || collectedSoFar > 0);
 
     return {
       isSavingPlan: schedSavingTarget > 0 || Boolean(member?.is_saving_plan),
+      isPartial,
+      totalAmount,
+      collectedSoFar,
       emiDue,
       savingDue,
       totalDue: emiDue + savingDue,
@@ -156,7 +163,16 @@ export default function Collections() {
     };
   };
 
-  const memberTargets = {}; // Map to store each member's target info (split EMI + Saving)
+  const isCollectableScheduleForDate = (s, targetDate) => {
+    const sDate = String(s.scheduled_date || '').split('T')[0].split(' ')[0];
+    const cleanStatus = String(s.status || '').trim().toLowerCase();
+    const isSettled = ['paid', 'received', 'verified', 'foreclosed'].includes(cleanStatus);
+    if (isSettled) return false;
+    const isPartial = cleanStatus === 'partial' || Number(s.collected_amount || 0) > 0;
+    return sDate === targetDate || (isPartial && sDate <= targetDate);
+  };
+
+  const memberTargets = {}; // Map to store each member's target info (split EMI + Saving + Partial)
   
   members.forEach((member) => {
     const memberSchedules = schedules.filter(s => 
@@ -164,31 +180,41 @@ export default function Collections() {
       (s.member_name && member.member_name && s.member_name.trim().toLowerCase() === member.member_name.trim().toLowerCase())
     );
     
-    const matchingSchedules = memberSchedules.filter(s => {
-      const sDate = s.scheduled_date.split('T')[0].split(' ')[0];
-      const cleanStatus = s.status ? String(s.status).trim() : '';
-      return (cleanStatus === 'Pending' || cleanStatus === 'Approved' || cleanStatus === 'Partial' || cleanStatus === 'Active') && (sDate === selectedDate);
-    });
+    const matchingSchedules = memberSchedules.filter(s => isCollectableScheduleForDate(s, selectedDate));
     
     let emiDueSum = 0;
     let savingDueSum = 0;
     let penaltyAmount = 0;
+    let scheduledTotal = 0;
+    let partialPaid = 0;
+    let hasPartial = false;
     let isSavingPlan = Boolean(member.is_saving_plan);
     let weekStrings = [];
+    let partialWeekStrings = [];
     
     matchingSchedules.forEach(s => {
       const split = computeScheduleSplit(s, member);
       emiDueSum += split.emiDue;
       savingDueSum += split.savingDue;
       penaltyAmount += split.penalty;
+      scheduledTotal += split.totalAmount;
+      partialPaid += split.collectedSoFar;
+      if (split.isPartial) {
+        hasPartial = true;
+        if (s.week_number) partialWeekStrings.push(`W${s.week_number}`);
+      }
       if (split.isSavingPlan) isSavingPlan = true;
-      if (s.week_number) weekStrings.push(`Week ${s.week_number}`);
+      if (s.week_number) weekStrings.push(`Week ${s.week_number}${split.isPartial ? ' (Partial)' : ''}`);
     });
     
     memberTargets[member.id] = {
       amount: emiDueSum + savingDueSum,
       emiDue: emiDueSum,
       savingDue: savingDueSum,
+      scheduledTotal,
+      partialPaid,
+      hasPartial,
+      partialWeeks: partialWeekStrings,
       isSavingPlan,
       planName: member.scheme_name || (isSavingPlan ? 'Saving Plan' : ''),
       penalty: penaltyAmount,
@@ -228,11 +254,11 @@ export default function Collections() {
   });
   centerGlobalTarget = totalCenterTarget;
 
-  const totalCenterCollected = filteredMembers.reduce((sum, member) => {
-    // Only count collections that belong to the currently viewed scheduled date
+  const totalCenterCollected = members.reduce((sum, member) => {
+    // Count collections belonging to the currently viewed scheduled date across all center members
     const memberSchedules = schedules.filter(s => 
       (s.loan_id === member.id || (s.member_name && member.member_name && s.member_name.trim().toLowerCase() === member.member_name.trim().toLowerCase())) && 
-      s.scheduled_date === selectedDate
+      String(s.scheduled_date || '').split('T')[0].split(' ')[0] === selectedDate
     );
     return sum + memberSchedules.reduce((acc, s) => acc + Number(s.collected_amount || 0), 0);
   }, 0);
@@ -277,13 +303,12 @@ export default function Collections() {
           const memberId = Number(memberIdStr);
           const member = members.find(m => m.id === memberId);
           const tInfo = memberTargets[memberId] || { isSavingPlan: false };
-          // Get all active schedules that are due on selected date
+          // Get all collectable schedules for selected date (today's dues + any Partial balance <= selectedDate)
           const mSchedules = schedules
             .filter(s => {
               const isMatch = (s.loan_id && String(s.loan_id) === String(memberId)) ||
                 (!s.loan_id && s.member_name && member && member.member_name && s.member_name.trim().toLowerCase() === member.member_name.trim().toLowerCase());
-              const cleanStatus = s.status ? String(s.status).trim() : '';
-              return isMatch && cleanStatus !== 'Paid' && cleanStatus !== 'Received' && cleanStatus !== 'Verified' && s.scheduled_date.split('T')[0].split(' ')[0] === selectedDate;
+              return isMatch && isCollectableScheduleForDate(s, selectedDate);
             })
             .sort((a,b) => new Date(a.scheduled_date) - new Date(b.scheduled_date));
 
@@ -469,7 +494,9 @@ export default function Collections() {
           >
             <option value="">-- Choose Center --</option>
             {centers.map(center => (
-              <option key={center.id} value={center.id}>{center.name}</option>
+              <option key={center.id} value={center.id}>
+                {center.name}{center.partialCount > 0 ? ` (${center.partialCount} Partial)` : ''}
+              </option>
             ))}
           </select>
         </div>
@@ -575,6 +602,11 @@ export default function Collections() {
                                     <span className="text-[9px] px-2 py-0.5 bg-indigo-500/10 text-indigo-400 border border-indigo-500/20 rounded text-center font-mono font-bold tracking-widest uppercase">
                                       Member No: {member.member_no || 'N/A'}
                                     </span>
+                                    {targetInfo.hasPartial && (
+                                      <span className="text-[9px] px-2 py-0.5 bg-amber-500/15 text-amber-300 border border-amber-500/30 rounded font-black tracking-wider uppercase">
+                                        Partial Paid: ₹{Number(targetInfo.partialPaid || 0).toLocaleString()}
+                                      </span>
+                                    )}
                                     {targetInfo.isSavingPlan && (
                                       <span className="text-[9px] px-2 py-0.5 bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 rounded font-black tracking-wider uppercase flex items-center gap-1">
                                         <FaCoins size={9} /> Saving Plan
@@ -592,6 +624,11 @@ export default function Collections() {
                                     <span className="px-3 py-1 bg-red-500/10 text-red-400 text-sm font-black rounded-xl font-mono tracking-tighter border border-red-500/20 shadow-inner">
                                       ₹{target.toLocaleString()}
                                     </span>
+                                    {(targetInfo.hasPartial || targetInfo.partialPaid > 0) && (
+                                      <span className="px-2 py-1 bg-amber-500/15 text-amber-300 text-[10px] font-black rounded-lg font-mono border border-amber-500/30">
+                                        Bill ₹{Number(targetInfo.scheduledTotal || 0).toLocaleString()} • Paid ₹{Number(targetInfo.partialPaid || 0).toLocaleString()}
+                                      </span>
+                                    )}
                                     {targetInfo.isSavingPlan && (
                                       <>
                                         <span className="px-2 py-1 bg-blue-500/10 text-blue-300 text-[10px] font-black rounded-lg font-mono border border-blue-500/20">
