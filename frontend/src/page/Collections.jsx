@@ -148,8 +148,12 @@ export default function Collections() {
     const emiDue = Math.max(0, emiPlusPenaltyTarget - emiCollected);
     const savingDue = Math.max(0, schedSavingTarget - savingCollected);
     const cleanStatus = String(s.status || '').trim().toLowerCase();
-    const isSettled = ['paid', 'received', 'verified', 'foreclosed'].includes(cleanStatus);
-    const isPartial = !isSettled && (cleanStatus === 'partial' || collectedSoFar > 0);
+    const isLoanClosed = ['foreclosed', 'closed', 'settled', 'cancelled', 'rejected', 'archived'].includes(
+      String(member?.status || '').trim().toLowerCase()
+    );
+    const isShortPaid = !isLoanClosed && cleanStatus !== 'foreclosed' && collectedSoFar > 0 && totalAmount > 0 && collectedSoFar < totalAmount;
+    const isSettled = !isShortPaid && ['paid', 'received', 'verified', 'foreclosed'].includes(cleanStatus);
+    const isPartial = !isSettled && (cleanStatus === 'partial' || isShortPaid || collectedSoFar > 0);
 
     return {
       isSavingPlan: schedSavingTarget > 0 || Boolean(member?.is_saving_plan),
@@ -163,11 +167,23 @@ export default function Collections() {
     };
   };
 
-  const isCollectableScheduleForDate = (s, targetDate) => {
+  const isScheduleEffectivelySettled = (s, loanStatus) => {
+    const cleanStatus = String(s?.status || '').trim().toLowerCase();
+    const isLoanClosed = ['foreclosed', 'closed', 'settled', 'cancelled', 'rejected', 'archived'].includes(
+      String(loanStatus || '').trim().toLowerCase()
+    );
+    if (cleanStatus === 'foreclosed' || isLoanClosed) {
+      return ['paid', 'received', 'verified', 'foreclosed'].includes(cleanStatus);
+    }
+    const amt = Number(s?.amount) || 0;
+    const col = Number(s?.collected_amount) || 0;
+    if (col > 0 && amt > 0 && col < amt) return false;
+    return ['paid', 'received', 'verified'].includes(cleanStatus);
+  };
+
+  const isCollectableScheduleForDate = (s, targetDate, loanStatus) => {
     const sDate = String(s.scheduled_date || '').split('T')[0].split(' ')[0];
-    const cleanStatus = String(s.status || '').trim().toLowerCase();
-    const isSettled = ['paid', 'received', 'verified', 'foreclosed'].includes(cleanStatus);
-    if (isSettled) return false;
+    if (isScheduleEffectivelySettled(s, loanStatus)) return false;
     return sDate === targetDate;
   };
 
@@ -180,7 +196,7 @@ export default function Collections() {
       (s.member_name && member.member_name && s.member_name.trim().toLowerCase() === member.member_name.trim().toLowerCase())
     );
     
-    const matchingSchedules = memberSchedules.filter(s => isCollectableScheduleForDate(s, selectedDate));
+    const matchingSchedules = memberSchedules.filter(s => isCollectableScheduleForDate(s, selectedDate, member.status));
     
     let emiDueSum = 0;
     let savingDueSum = 0;
@@ -215,10 +231,12 @@ export default function Collections() {
 
     memberSchedules.forEach(s => {
       const sDate = String(s.scheduled_date || '').split('T')[0].split(' ')[0];
+      const isSettled = isScheduleEffectivelySettled(s, member.status);
       const cleanStatus = String(s.status || '').trim().toLowerCase();
-      const isSettled = ['paid', 'received', 'verified', 'foreclosed'].includes(cleanStatus);
-      const isPartial = cleanStatus === 'partial' || Number(s.collected_amount || 0) > 0;
-      if (!isSettled && isPartial && sDate && sDate < selectedDate) {
+      const colAmt = Number(s.collected_amount || 0);
+      const billAmt = Number(s.amount || 0);
+      const isPartial = !isSettled && (cleanStatus === 'partial' || (colAmt > 0 && billAmt > 0 && colAmt < billAmt) || colAmt > 0);
+      if (isPartial && sDate && sDate < selectedDate) {
         const split = computeScheduleSplit(s, member);
         const balOnly = Math.max(0, Number(split.emiDue || 0) + Number(split.savingDue || 0));
         prevPartialBalance += balOnly;

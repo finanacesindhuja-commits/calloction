@@ -801,14 +801,14 @@ export default function PendingSettlement() {
                                     className={`px-2 py-0.5 rounded text-[9px] font-extrabold uppercase tracking-wider ${
                                       sch.isPaid
                                         ? 'bg-emerald-500/20 text-emerald-400'
-                                        : sch.status === 'Partial'
+                                        : (sch.isPartial || sch.status === 'Partial')
                                         ? 'bg-yellow-500/20 text-yellow-400'
                                         : sch.isPastOrToday
                                         ? 'bg-rose-500/20 text-rose-400'
                                         : 'bg-slate-800 text-slate-400'
                                     }`}
                                   >
-                                    {sch.isPaid ? 'Paid' : sch.status === 'Partial' ? 'Partial' : sch.isPastOrToday ? 'Overdue' : 'Upcoming'}
+                                    {sch.isPaid ? 'Paid' : (sch.isPartial || sch.status === 'Partial') ? 'Partial' : sch.isPastOrToday ? 'Overdue' : 'Upcoming'}
                                   </span>
                                   {!sch.isPaid && sch.daysLate > 0 && (
                                     <span className="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-300 text-[9px] font-bold">

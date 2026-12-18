@@ -17,7 +17,22 @@ export default function Dashboard() {
 
   const apiUrl = API_URL;
   const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
-  const isSettledStatus = (status) => ['paid', 'received', 'verified', 'foreclosed'].includes(String(status || '').trim().toLowerCase());
+  const isSettledStatus = (s, loanStatus = null) => {
+    if (typeof s === 'string') {
+      return ['paid', 'received', 'verified', 'foreclosed'].includes(s.trim().toLowerCase());
+    }
+    const cleanStatus = String(s?.status || '').trim().toLowerCase();
+    const isClosed = ['foreclosed', 'closed', 'settled', 'cancelled', 'rejected', 'archived'].includes(
+      String(loanStatus || '').trim().toLowerCase()
+    );
+    if (cleanStatus === 'foreclosed' || isClosed) {
+      return ['paid', 'received', 'verified', 'foreclosed'].includes(cleanStatus);
+    }
+    const amt = Number(s?.amount) || 0;
+    const col = Number(s?.collected_amount) || 0;
+    if (col > 0 && amt > 0 && col < amt) return false;
+    return ['paid', 'received', 'verified'].includes(cleanStatus);
+  };
 
   useEffect(() => {
     fetchCenters();
@@ -212,7 +227,7 @@ export default function Dashboard() {
                         const mSchedules = memberSchedules[String(member.id)] || memberSchedules[`name_${member.member_name?.trim().toLowerCase()}`] || [];
                         // ✅ CLOSED = only when DB loan status is 'CLOSED' (all EMIs paid & verified by backend)
                         const isClosed = member.status === 'CLOSED' || closedLoanIds.has(member.id);
-                        const partialScheds = mSchedules.filter(s => !isSettledStatus(s.status) && (String(s.status || '').trim().toLowerCase() === 'partial' || Number(s.collected_amount || 0) > 0));
+                        const partialScheds = mSchedules.filter(s => !isSettledStatus(s, member.status) && (String(s.status || '').trim().toLowerCase() === 'partial' || Number(s.collected_amount || 0) > 0));
                         const partialPaidSum = partialScheds.reduce((sum, s) => sum + Number(s.collected_amount || 0), 0);
                         const partialDueSum = partialScheds.reduce((sum, s) => sum + Math.max(0, Number(s.amount || 0) + (Number(s.penalty) || 0) - Number(s.collected_amount || 0)), 0);
 
@@ -305,7 +320,7 @@ export default function Dashboard() {
                       <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-6">
                         {((memberSchedules[String(selectedMember.id)] || memberSchedules[`name_${selectedMember.member_name?.trim().toLowerCase()}`]) || [])
                           .map((week, idx) => {
-                          const isSettled = isSettledStatus(week.status);
+                          const isSettled = isSettledStatus(week, selectedMember?.status);
                           const collectedAmt = Number(week.collected_amount || 0);
                           const isPartial = !isSettled && (String(week.status || '').trim().toLowerCase() === 'partial' || collectedAmt > 0);
                           const remainingDue = Math.max(0, Number(week.amount || 0) + (Number(week.penalty) || 0) - collectedAmt);

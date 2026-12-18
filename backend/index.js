@@ -698,6 +698,40 @@ async function syncScheduleSaving(schedule, totalCollectedOnSchedule, penalty = 
 const FORECLOSURE_BUCKET = 'loan-foreclosures';
 const FORECLOSURE_STORAGE_PATH = 'records.json';
 
+// Shared helpers to distinguish truly settled schedules from active short-paid Partial schedules
+const isLoanClosedStatus = (loanStatus) =>
+  ['foreclosed', 'closed', 'settled', 'cancelled', 'rejected', 'archived'].includes(
+    String(loanStatus || '').trim().toLowerCase()
+  );
+
+const isScheduleEffectivelySettled = (schedule, loanStatus = null) => {
+  const cleanStatus = String(schedule?.status || '').trim().toLowerCase();
+  if (cleanStatus === 'foreclosed' || isLoanClosedStatus(loanStatus)) {
+    return ['paid', 'received', 'verified', 'foreclosed'].includes(cleanStatus);
+  }
+  const billAmt = Number(schedule?.amount) || 0;
+  const collectedAmt = Number(schedule?.collected_amount) || 0;
+  // Even if Manager marked cash 'Received' / 'Paid', any short-payment (< bill) remains an open Partial balance
+  if (collectedAmt > 0 && billAmt > 0 && collectedAmt < billAmt) {
+    return false;
+  }
+  return ['paid', 'received', 'verified'].includes(cleanStatus);
+};
+
+const isSchedulePartialRow = (schedule, loanStatus = null) => {
+  if (isScheduleEffectivelySettled(schedule, loanStatus)) return false;
+  const cleanStatus = String(schedule?.status || '').trim().toLowerCase();
+  const billAmt = Number(schedule?.amount) || 0;
+  const collectedAmt = Number(schedule?.collected_amount) || 0;
+  return cleanStatus === 'partial' || (collectedAmt > 0 && billAmt > 0 && collectedAmt < billAmt) || collectedAmt > 0;
+};
+
+const getPenaltyForSchedule = (schedule, loanStatus = null) => {
+  if (isScheduleEffectivelySettled(schedule, loanStatus)) return 0;
+  // Calculate late fee dynamically for any unsettled (Pending, Partial, or Received short-paid) schedule
+  return getPenalty(schedule?.scheduled_date, 'Pending');
+};
+
 const isScheduleSettledStatus = (status) =>
   ['paid', 'received', 'verified', 'foreclosed'].includes(String(status || '').trim().toLowerCase());
 
@@ -738,10 +772,10 @@ const calculateForeclosureBreakdown = (rawSchedules, loan = null) => {
   const unpaidItems = [];
 
   const schedules = (rawSchedules || []).map(s => {
-    const rawPenalty = getPenalty(s.scheduled_date, s.status);
+    const rawPenalty = getPenaltyForSchedule(s, loan?.status);
     const { emiAmount, savingAmount } = getForeclosureScheduleSplit(s, loan);
     const collected = Number(s.collected_amount) || 0;
-    const isPaid = isScheduleSettledStatus(s.status);
+    const isPaid = isScheduleEffectivelySettled(s, loan?.status);
 
     totalCollected += collected;
 
@@ -1052,20 +1086,26 @@ app.get('/api/stats', cacheMiddleware(15), async (req, res) => {
       const centerMap = {};
       (allCentersData || []).forEach(c => centerMap[c.id] = c.name);
 
+      const { data: allLoansForStats } = await supabase.from('loans').select('id, status');
+      const loanStatusMap = {};
+      (allLoansForStats || []).forEach(l => { loanStatusMap[l.id] = l.status; });
+
       let centerTargets = {};
 
       (allSchedules || []).forEach(s => {
         const approvedDate = toISTDateString(s.approved_at);
         const isForeclosedRow = String(s.plan_name || '').toUpperCase().startsWith('FORECLOSED');
+        const loanStatus = s.loan_id ? loanStatusMap[s.loan_id] : null;
+        const settled = isScheduleEffectivelySettled(s, loanStatus);
 
         if (s.scheduled_date <= today) {
-          const penalty = getPenalty(s.scheduled_date, s.status);
+          const penalty = getPenaltyForSchedule(s, loanStatus);
           const fullAmount = (Number(s.amount) || 0) + penalty;
           const collected = Number(s.collected_amount) || 0;
           const due = fullAmount - collected;
           
           // 1. Calculate remaining target currently
-          if (!isScheduleSettledStatus(s.status)) {
+          if (!settled) {
             const dueAmount = due > 0 ? due : 0;
             targetToday += dueAmount;
             
@@ -1081,7 +1121,7 @@ app.get('/api/stats', cacheMiddleware(15), async (req, res) => {
             strictlyCollectedToday += collected;
             startOfDayTarget += (due > 0 ? due : 0) + collected;
             if (s.id) todayScheduleIds.push(s.id);
-          } else if (!isScheduleSettledStatus(s.status)) {
+          } else if (!settled) {
             // If no payment was made today, whatever is due right now was also due this morning
             startOfDayTarget += due > 0 ? due : 0;
           }
@@ -1194,39 +1234,42 @@ app.get('/api/centers', cacheMiddleware(15), async (req, res) => {
         if (staffCenterIds.length === 0) return [];
       }
 
-      // Strictly fetch unpaid schedules for targetDate ONLY
+      // Strictly fetch unpaid or short-paid partial schedules for targetDate ONLY
       let schQuery = supabase
         .from('collection_schedules')
-        .select('center_id, loan_id, status, collected_amount')
+        .select('center_id, loan_id, status, amount, collected_amount')
         .eq('scheduled_date', targetDate)
-        .not('status', 'in', '("Paid","Received","Verified","Foreclosed")');
+        .neq('status', 'Foreclosed');
 
       if (staffCenterIds) {
         schQuery = schQuery.in('center_id', staffCenterIds);
       }
 
-      const { data: pendingSchedules, error: schError } = await schQuery;
+      const { data: rawDateSchedules, error: schError } = await schQuery;
       if (schError) throw schError;
-      if (!pendingSchedules || pendingSchedules.length === 0) return [];
+      if (!rawDateSchedules || rawDateSchedules.length === 0) return [];
 
       // Exclude schedules belonging to closed/foreclosed loans
-      const candidateLoanIds = [...new Set(pendingSchedules.map(s => s.loan_id).filter(Boolean))];
-      const closedLoanIdSet = new Set();
+      const candidateLoanIds = [...new Set(rawDateSchedules.map(s => s.loan_id).filter(Boolean))];
+      const loanStatusMap = {};
       if (candidateLoanIds.length > 0) {
         const { data: loanRows } = await supabase
           .from('loans')
           .select('id, status')
           .in('id', candidateLoanIds);
         (loanRows || []).forEach(l => {
-          if (['CLOSED', 'FORECLOSED', 'SETTLED', 'CANCELLED', 'REJECTED'].includes(String(l.status || '').trim().toUpperCase())) {
-            closedLoanIdSet.add(l.id);
-          }
+          loanStatusMap[l.id] = l.status;
         });
       }
 
       const activeCenterIds = [...new Set(
-        pendingSchedules
-          .filter(s => s.center_id && (!s.loan_id || !closedLoanIdSet.has(s.loan_id)))
+        rawDateSchedules
+          .filter(s => {
+            if (!s.center_id) return false;
+            const loanStatus = s.loan_id ? loanStatusMap[s.loan_id] : null;
+            if (isLoanClosedStatus(loanStatus)) return false;
+            return !isScheduleEffectivelySettled(s, loanStatus);
+          })
           .map(s => s.center_id)
       )];
       if (activeCenterIds.length === 0) return [];
@@ -1244,20 +1287,39 @@ app.get('/api/centers', cacheMiddleware(15), async (req, res) => {
       const { data: centers, error: centerError } = await centerQuery;
       if (centerError) throw centerError;
 
-      // Count any Partial schedules inside these today-active centers (informational only)
-      const { data: partialRows } = await supabase
-        .from('collection_schedules')
-        .select('center_id, loan_id, status, collected_amount')
-        .in('center_id', activeCenterIds)
-        .lte('scheduled_date', targetDate)
-        .not('status', 'in', '("Paid","Received","Verified","Foreclosed")')
-        .or('status.ilike.%partial%,collected_amount.gt.0');
+      // Count any Partial (or short-paid Received) schedules inside these today-active centers (informational only)
+      const { data: activeCenterLoans } = await supabase
+        .from('loans')
+        .select('id, status')
+        .in('center_id', activeCenterIds);
+      const centerLoanStatusMap = {};
+      (activeCenterLoans || []).forEach(l => { centerLoanStatusMap[l.id] = l.status; });
+
+      const partialRows = [];
+      let pFrom = 0;
+      const pPageSize = 1000;
+      while (true) {
+        const { data: pageRows, error: pErr } = await supabase
+          .from('collection_schedules')
+          .select('center_id, loan_id, status, amount, collected_amount')
+          .in('center_id', activeCenterIds)
+          .lte('scheduled_date', targetDate)
+          .neq('status', 'Foreclosed')
+          .or('status.ilike.%partial%,collected_amount.gt.0')
+          .range(pFrom, pFrom + pPageSize - 1);
+        if (pErr) throw pErr;
+        if (!pageRows || pageRows.length === 0) break;
+        partialRows.push(...pageRows);
+        if (pageRows.length < pPageSize) break;
+        pFrom += pPageSize;
+      }
 
       const partialCountMap = {};
-      (partialRows || []).forEach(p => {
+      partialRows.forEach(p => {
         if (!p.center_id) return;
-        const cleanStatus = String(p.status || '').trim().toLowerCase();
-        if (cleanStatus === 'partial' || Number(p.collected_amount || 0) > 0) {
+        const loanStatus = p.loan_id ? centerLoanStatusMap[p.loan_id] : null;
+        if (isLoanClosedStatus(loanStatus)) return;
+        if (isSchedulePartialRow(p, loanStatus)) {
           partialCountMap[p.center_id] = (partialCountMap[p.center_id] || 0) + 1;
         }
       });
@@ -1292,12 +1354,6 @@ app.get('/api/bills/:centerId', async (req, res) => {
 
     if (schError) throw schError;
 
-    // Map schedules to include daily penalty
-    const schedules = (rawSchedules || []).map(s => ({
-      ...s,
-      penalty: getPenalty(s.scheduled_date, s.status)
-    }));
-
     // 2. Get members of this center — include CLOSED loans & Saving Plan fields
     const { data: members, error: memError } = await supabase
       .from('loans')
@@ -1306,6 +1362,15 @@ app.get('/api/bills/:centerId', async (req, res) => {
       .in('status', ['DISBURSED', 'ACTIVE', 'CREDITED', 'SANCTIONED', 'ARCHIVED', 'CLOSED']);
 
     if (memError) throw memError;
+
+    const loanStatusMap = {};
+    (members || []).forEach(m => { loanStatusMap[m.id] = m.status; });
+
+    // Map schedules to include daily penalty (also on short-paid Received schedules)
+    const schedules = (rawSchedules || []).map(s => ({
+      ...s,
+      penalty: getPenaltyForSchedule(s, loanStatusMap[s.loan_id])
+    }));
 
     const formattedMembers = (members || []).map(m => ({
       ...m,
@@ -1454,8 +1519,7 @@ app.post('/api/collections/:id/pay', async (req, res) => {
               
               let remainingBal = 0;
               (loanSchedules || []).forEach(s => {
-                const sClean = s.status ? String(s.status).trim() : '';
-                if (!['Paid', 'Received', 'Verified'].includes(sClean)) {
+                if (!isScheduleEffectivelySettled(s, loan.status)) {
                   const rem = Number(s.amount) - (Number(s.collected_amount) || 0);
                   if (rem > 0) remainingBal += rem;
                 }
@@ -1717,11 +1781,12 @@ app.post('/api/collections/batch-pay', async (req, res) => {
           .select('loan_id, amount, collected_amount, status')
           .in('loan_id', paidLoanIds);
 
+        const loanStatusMapForWa = {};
+        (loansData || []).forEach(l => { loanStatusMapForWa[l.id] = l.status; });
         const balanceMap = {};
         (allSchedulesForLoans || []).forEach(s => {
           if (!balanceMap[s.loan_id]) balanceMap[s.loan_id] = 0;
-          const cleanStatus = s.status ? String(s.status).trim() : '';
-          if (!['Paid', 'Received', 'Verified'].includes(cleanStatus)) {
+          if (!isScheduleEffectivelySettled(s, loanStatusMapForWa[s.loan_id])) {
             const due = Number(s.amount) - (Number(s.collected_amount) || 0);
             if (due > 0) balanceMap[s.loan_id] += due;
           }
@@ -2300,11 +2365,11 @@ const summarizePendingLoanSchedules = (loan, pendingSchedules, todayStr = getTod
   const partialWeeks = [];
 
   const detailedSchedules = (pendingSchedules || []).map(s => {
-    const penalty = getPenalty(s.scheduled_date, s.status);
+    const penalty = getPenaltyForSchedule(s, loan?.status);
     const schedBill = Number(s.amount) || 0;
     const collectedAmt = Number(s.collected_amount) || 0;
     const remEMI = Math.max(0, schedBill - collectedAmt);
-    const isPartial = String(s.status || '').trim().toLowerCase() === 'partial' || collectedAmt > 0;
+    const isPartial = isSchedulePartialRow(s, loan?.status);
     const schedDateStr = String(s.scheduled_date || '').split('T')[0].split(' ')[0];
     const daysLate = getDaysLateFromDate(schedDateStr, todayStr);
 
@@ -2426,7 +2491,7 @@ app.get('/api/pending-settlement/members', async (req, res) => {
 
       let results = matchedLoans.map(loan => {
         const schs = schMap[loan.id] || [];
-        const pendingSchs = schs.filter(s => s.scheduled_date <= today && !isScheduleSettledStatus(s.status));
+        const pendingSchs = schs.filter(s => s.scheduled_date <= today && !isScheduleEffectivelySettled(s, loan.status));
         return summarizePendingLoanSchedules(loan, pendingSchs, today);
       });
 
@@ -2435,7 +2500,10 @@ app.get('/api/pending-settlement/members', async (req, res) => {
       }
 
       results.sort((a, b) => {
-        if (onlyPartialFlag || b.totalPendingDue === a.totalPendingDue) {
+        if (onlyPartialFlag) {
+          return (b.pendingEMITotal - a.pendingEMITotal) || (b.totalPendingDue - a.totalPendingDue);
+        }
+        if (b.totalPendingDue === a.totalPendingDue) {
           return Number(b.hasPartialPayment) - Number(a.hasPartialPayment);
         }
         return b.totalPendingDue - a.totalPendingDue;
@@ -2443,44 +2511,71 @@ app.get('/api/pending-settlement/members', async (req, res) => {
       return res.json(results);
     }
 
-    // CASE B: Default / Filtered View — Fetch pending or partial schedules due on or before today
-    let schQuery = supabase
-      .from('collection_schedules')
-      .select('id, loan_id, member_id, member_name, week_number, amount, collected_amount, scheduled_date, approved_at, status, center_id')
-      .lte('scheduled_date', today)
-      .not('status', 'in', '("Paid","Received","Verified","Foreclosed")')
-      .order('scheduled_date', { ascending: true });
-
-    if (onlyPartialFlag) {
-      schQuery = schQuery.or('status.ilike.%partial%,collected_amount.gt.0');
-    }
-
-    if (centerId) {
-      schQuery = schQuery.eq('center_id', centerId);
-    }
-
+    // CASE B: Default / Filtered View — Fetch pending or partial (including short-paid Received) schedules
+    let staffCenterIds = null;
     if (staffId) {
       const { data: staffCenters } = await supabase.from('centers').select('id').ilike('staff_id', staffId);
-      const staffCenterIds = (staffCenters || []).map(c => c.id);
-      if (staffCenterIds.length > 0) {
-        schQuery = schQuery.in('center_id', staffCenterIds);
-      } else {
-        return res.json([]);
-      }
+      staffCenterIds = (staffCenters || []).map(c => c.id);
+      if (staffCenterIds.length === 0) return res.json([]);
     }
 
-    const { data: pendingSchedules, error: schErr } = await schQuery;
-    if (schErr) throw schErr;
-    if (!pendingSchedules || pendingSchedules.length === 0) return res.json([]);
+    // Fetch active (non-closed, non-foreclosed) loans upfront so we never accidentally treat Foreclosed loans as partial
+    let activeLoansQuery = supabase
+      .from('loans')
+      .select('id, member_id, member_name, mobile_no, nominee_mobile, amount_sanctioned, scheme_name, is_saving_plan, center_id, status, member_photo_url, centers(name), members(id, member_no)')
+      .in('status', ['DISBURSED', 'ACTIVE', 'CREDITED', 'SANCTIONED']);
+    if (centerId) {
+      activeLoansQuery = activeLoansQuery.eq('center_id', centerId);
+    }
+    if (staffCenterIds) {
+      activeLoansQuery = activeLoansQuery.in('center_id', staffCenterIds);
+    }
+    const { data: activeLoansData, error: activeLoansErr } = await activeLoansQuery;
+    if (activeLoansErr) throw activeLoansErr;
+    if (!activeLoansData || activeLoansData.length === 0) return res.json([]);
 
-    // Group schedules by loan_id
+    const activeLoanMap = {};
+    activeLoansData.forEach(l => { activeLoanMap[l.id] = l; });
+
+    // Paginate to bypass Supabase's 1,000-row cap so short-paid Received rows are always included
+    const pendingSchedules = [];
+    let from = 0;
+    const pageSize = 1000;
+    while (true) {
+      let schQuery = supabase
+        .from('collection_schedules')
+        .select('id, loan_id, member_id, member_name, week_number, amount, collected_amount, scheduled_date, approved_at, status, center_id')
+        .lte('scheduled_date', today)
+        .neq('status', 'Foreclosed')
+        .order('scheduled_date', { ascending: true })
+        .range(from, from + pageSize - 1);
+
+      if (onlyPartialFlag) {
+        schQuery = schQuery.or('status.ilike.%partial%,collected_amount.gt.0');
+      }
+
+      if (centerId) {
+        schQuery = schQuery.eq('center_id', centerId);
+      }
+      if (staffCenterIds) {
+        schQuery = schQuery.in('center_id', staffCenterIds);
+      }
+
+      const { data: page, error: schErr } = await schQuery;
+      if (schErr) throw schErr;
+      if (!page || page.length === 0) break;
+      pendingSchedules.push(...page);
+      if (page.length < pageSize) break;
+      from += pageSize;
+    }
+
+    // Include ALL pending/partial rows for those loans (including short-paid Received weeks!)
     const loanGroupMap = {};
     pendingSchedules.forEach(s => {
-      if (!s.loan_id) return;
-      if (onlyPartialFlag) {
-        const isPartial = String(s.status || '').trim().toLowerCase() === 'partial' || Number(s.collected_amount || 0) > 0;
-        if (!isPartial) return;
-      }
+      if (!s.loan_id || !activeLoanMap[s.loan_id]) return;
+      const loanStatus = activeLoanMap[s.loan_id].status;
+      if (isScheduleEffectivelySettled(s, loanStatus)) return;
+      if (onlyPartialFlag && !isSchedulePartialRow(s, loanStatus)) return;
       if (!loanGroupMap[s.loan_id]) {
         loanGroupMap[s.loan_id] = [];
       }
@@ -2490,22 +2585,18 @@ app.get('/api/pending-settlement/members', async (req, res) => {
     const loanIds = Object.keys(loanGroupMap).map(Number);
     if (loanIds.length === 0) return res.json([]);
 
-    // Fetch loan & member details (exclude closed/inactive loans)
-    const { data: loansData, error: loansErr } = await supabase
-      .from('loans')
-      .select('id, member_id, member_name, mobile_no, nominee_mobile, amount_sanctioned, scheme_name, is_saving_plan, center_id, status, member_photo_url, centers(name), members(id, member_no)')
-      .in('id', loanIds)
-      .in('status', ['DISBURSED', 'ACTIVE', 'CREDITED', 'SANCTIONED', 'ARCHIVED']);
+    // In onlyPartial mode, also fetch any unpaid overdue weeks for those matched partial loans if needed?
+    // Keep onlyPartial focused on partial/short-paid weeks; all other overdue weeks appear inside modal detail.
+    let result = loanIds
+      .map(id => summarizePendingLoanSchedules(activeLoanMap[id], loanGroupMap[id] || [], today))
+      .filter(Boolean);
 
-    if (loansErr) throw loansErr;
-
-    let result = (loansData || []).map(loan => summarizePendingLoanSchedules(loan, loanGroupMap[loan.id] || [], today));
     if (onlyPartialFlag) {
       result = result.filter(r => r.hasPartialPayment && r.pendingWeeksCount > 0);
+      result.sort((a, b) => (b.pendingEMITotal - a.pendingEMITotal) || (b.totalPendingDue - a.totalPendingDue));
+    } else {
+      result.sort((a, b) => b.totalPendingDue - a.totalPendingDue);
     }
-
-    // Sort by largest pending due first
-    result.sort((a, b) => b.totalPendingDue - a.totalPendingDue);
 
     res.json(result);
   } catch (err) {
@@ -2537,12 +2628,12 @@ app.get('/api/pending-settlement/loan/:loanId', async (req, res) => {
     if (schErr) throw schErr;
 
     const formattedSchedules = (schedules || []).map(s => {
-      const penalty = getPenalty(s.scheduled_date, s.status);
+      const isPaid = isScheduleEffectivelySettled(s, loan.status);
+      const penalty = getPenaltyForSchedule(s, loan.status);
       const isPastOrToday = s.scheduled_date <= today;
-      const isPaid = isScheduleSettledStatus(s.status);
       const collectedAmt = Number(s.collected_amount) || 0;
-      const isPartial = !isPaid && (String(s.status || '').trim().toLowerCase() === 'partial' || collectedAmt > 0);
-      const remEMI = Math.max(0, Number(s.amount) - collectedAmt);
+      const isPartial = isSchedulePartialRow(s, loan.status);
+      const remEMI = isPaid ? 0 : Math.max(0, Number(s.amount) - collectedAmt);
       const totalDue = remEMI + penalty;
       const daysLate = isPaid ? 0 : getDaysLateFromDate(s.scheduled_date, today);
 
@@ -2630,18 +2721,18 @@ app.post('/api/pending-settlement/pay', async (req, res) => {
     // Fetch loan details
     const { data: loan, error: loanErr } = await supabase
       .from('loans')
-      .select('id, member_name, mobile_no, nominee_mobile, amount_sanctioned, is_saving_plan, total_saving, center_id, centers(name), members(member_no)')
+      .select('id, status, member_name, mobile_no, nominee_mobile, amount_sanctioned, is_saving_plan, total_saving, center_id, centers(name), members(member_no)')
       .eq('id', loanId)
       .single();
 
     if (loanErr || !loan) return res.status(404).json({ error: 'Loan not found' });
 
-    // Fetch pending schedules for this loan
+    // Fetch pending or short-paid schedules for this loan (do not exclude Received short-paid rows!)
     let schQuery = supabase
       .from('collection_schedules')
       .select('*')
       .eq('loan_id', loanId)
-      .not('status', 'in', '("Paid","Received","Verified")')
+      .neq('status', 'Foreclosed')
       .order('scheduled_date', { ascending: true });
 
     if (selectedScheduleIds && selectedScheduleIds.length > 0) {
@@ -2650,9 +2741,10 @@ app.post('/api/pending-settlement/pay', async (req, res) => {
       schQuery = schQuery.lte('scheduled_date', today);
     }
 
-    const { data: schedulesToProcess, error: schErr } = await schQuery;
+    const { data: rawSchedulesToProcess, error: schErr } = await schQuery;
     if (schErr) throw schErr;
-    if (!schedulesToProcess || schedulesToProcess.length === 0) {
+    const schedulesToProcess = (rawSchedulesToProcess || []).filter(sch => !isScheduleEffectivelySettled(sch, loan.status));
+    if (schedulesToProcess.length === 0) {
       return res.status(400).json({ error: 'No pending schedules to settle' });
     }
 
@@ -2673,7 +2765,7 @@ app.post('/api/pending-settlement/pay', async (req, res) => {
       const sch = schedulesToProcess[idx];
       if (remainingCash <= 0) break;
 
-      const fullPenalty = getPenalty(sch.scheduled_date, sch.status);
+      const fullPenalty = getPenaltyForSchedule(sch, loan.status);
       const waivedPortion = Math.round((fullPenalty * pct) / 100);
       const penalty = Math.max(0, fullPenalty - waivedPortion);
       waivedPenaltyTotal += waivedPortion;
@@ -2748,13 +2840,13 @@ app.post('/api/pending-settlement/pay', async (req, res) => {
     // Check if entire loan is now fully cleared / closed
     const { data: allLoanSchedules } = await supabase
       .from('collection_schedules')
-      .select('status')
+      .select('status, amount, collected_amount')
       .eq('loan_id', loanId);
 
     let isFullyPaid = false;
     let closedLoan = null;
     if (allLoanSchedules && allLoanSchedules.length > 0) {
-      isFullyPaid = allLoanSchedules.every(s => ['Paid', 'Received', 'Verified'].includes(s.status));
+      isFullyPaid = allLoanSchedules.every(s => isScheduleEffectivelySettled(s, loan.status));
       if (isFullyPaid) {
         const { data: closed } = await supabase
           .from('loans')
@@ -2774,7 +2866,7 @@ app.post('/api/pending-settlement/pay', async (req, res) => {
       .eq('loan_id', loanId);
 
     (freshSchedules || []).forEach(s => {
-      if (!['Paid', 'Received', 'Verified'].includes(s.status)) {
+      if (!isScheduleEffectivelySettled(s, closedLoan ? 'CLOSED' : loan.status)) {
         const d = Number(s.amount) - (Number(s.collected_amount) || 0);
         if (d > 0) remainingLoanBal += d;
       }
