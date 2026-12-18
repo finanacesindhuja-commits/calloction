@@ -45,10 +45,11 @@ export default function Dashboard() {
       return ['paid', 'received', 'verified', 'foreclosed'].includes(s.trim().toLowerCase());
     }
     const cleanStatus = String(s?.status || '').trim().toLowerCase();
+    const cleanPlan = String(s?.plan_name || '').trim().toUpperCase();
     const isClosed = ['foreclosed', 'closed', 'settled', 'cancelled', 'rejected', 'archived'].includes(
       String(loanStatus || '').trim().toLowerCase()
     );
-    if (cleanStatus === 'foreclosed' || isClosed) {
+    if (cleanStatus === 'foreclosed' || cleanPlan.includes('SETTLED') || cleanPlan.includes('FORECLOSED') || isClosed) {
       return ['paid', 'received', 'verified', 'foreclosed'].includes(cleanStatus);
     }
     const amt = Number(s?.amount) || 0;

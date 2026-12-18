@@ -166,10 +166,11 @@ export default function Collections() {
     const emiDue = Math.max(0, emiPlusPenaltyTarget - emiCollected);
     const savingDue = Math.max(0, schedSavingTarget - savingCollected);
     const cleanStatus = String(s.status || '').trim().toLowerCase();
+    const cleanPlan = String(s.plan_name || '').trim().toUpperCase();
     const isLoanClosed = ['foreclosed', 'closed', 'settled', 'cancelled', 'rejected', 'archived'].includes(
       String(member?.status || '').trim().toLowerCase()
     );
-    const isShortPaid = !isLoanClosed && cleanStatus !== 'foreclosed' && collectedSoFar > 0 && totalAmount > 0 && collectedSoFar < totalAmount;
+    const isShortPaid = !isLoanClosed && cleanStatus !== 'foreclosed' && !cleanPlan.includes('SETTLED') && !cleanPlan.includes('FORECLOSED') && collectedSoFar > 0 && totalAmount > 0 && collectedSoFar < totalAmount;
     const isSettled = !isShortPaid && ['paid', 'received', 'verified', 'foreclosed'].includes(cleanStatus);
     const isPartial = !isSettled && (cleanStatus === 'partial' || isShortPaid || collectedSoFar > 0);
 
@@ -187,10 +188,11 @@ export default function Collections() {
 
   const isScheduleEffectivelySettled = (s, loanStatus) => {
     const cleanStatus = String(s?.status || '').trim().toLowerCase();
+    const cleanPlan = String(s?.plan_name || '').trim().toUpperCase();
     const isLoanClosed = ['foreclosed', 'closed', 'settled', 'cancelled', 'rejected', 'archived'].includes(
       String(loanStatus || '').trim().toLowerCase()
     );
-    if (cleanStatus === 'foreclosed' || isLoanClosed) {
+    if (cleanStatus === 'foreclosed' || cleanPlan.includes('SETTLED') || cleanPlan.includes('FORECLOSED') || isLoanClosed) {
       return ['paid', 'received', 'verified', 'foreclosed'].includes(cleanStatus);
     }
     const amt = Number(s?.amount) || 0;

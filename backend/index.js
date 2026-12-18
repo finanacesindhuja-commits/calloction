@@ -706,7 +706,8 @@ const isLoanClosedStatus = (loanStatus) =>
 
 const isScheduleEffectivelySettled = (schedule, loanStatus = null) => {
   const cleanStatus = String(schedule?.status || '').trim().toLowerCase();
-  if (cleanStatus === 'foreclosed' || isLoanClosedStatus(loanStatus)) {
+  const cleanPlan = String(schedule?.plan_name || '').trim().toUpperCase();
+  if (cleanStatus === 'foreclosed' || cleanPlan.includes('SETTLED') || cleanPlan.includes('FORECLOSED') || isLoanClosedStatus(loanStatus)) {
     return ['paid', 'received', 'verified', 'foreclosed'].includes(cleanStatus);
   }
   const billAmt = Number(schedule?.amount) || 0;
@@ -1239,7 +1240,7 @@ app.get('/api/centers', cacheMiddleware(15), async (req, res) => {
       // Strictly fetch unpaid or short-paid partial schedules for targetDate ONLY
       let schQuery = supabase
         .from('collection_schedules')
-        .select('center_id, loan_id, status, amount, collected_amount')
+        .select('center_id, loan_id, status, amount, collected_amount, plan_name')
         .eq('scheduled_date', targetDate)
         .neq('status', 'Foreclosed');
 
@@ -1321,7 +1322,7 @@ app.get('/api/centers', cacheMiddleware(15), async (req, res) => {
       while (true) {
         const { data: pageRows, error: pErr } = await supabase
           .from('collection_schedules')
-          .select('id, center_id, loan_id, scheduled_date, status, amount, collected_amount')
+          .select('id, center_id, loan_id, scheduled_date, status, amount, collected_amount, plan_name')
           .in('center_id', activeCenterIds)
           .lte('scheduled_date', targetDate)
           .neq('status', 'Foreclosed')
@@ -2616,7 +2617,7 @@ app.get('/api/pending-settlement/members', async (req, res) => {
     while (true) {
       let schQuery = supabase
         .from('collection_schedules')
-        .select('id, loan_id, member_id, member_name, week_number, amount, collected_amount, scheduled_date, approved_at, status, center_id')
+        .select('id, loan_id, member_id, member_name, week_number, amount, collected_amount, scheduled_date, approved_at, status, center_id, plan_name')
         .lte('scheduled_date', today)
         .neq('status', 'Foreclosed')
         .order('scheduled_date', { ascending: true })
