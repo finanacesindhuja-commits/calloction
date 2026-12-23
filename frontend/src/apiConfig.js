@@ -1,8 +1,9 @@
 import { Capacitor } from '@capacitor/core';
 
 // Centralized API configuration
-const DEFAULT_CLOUD_URL = 'https://calloction.onrender.com';
-let API_URL = (import.meta.env.VITE_API_URL || '').trim();
+const DEFAULT_CLOUD_URL = 'https://ojhxryeefkzhgwxwgsxj.supabase.co/functions/v1/collection-api';
+const rawEnvUrl = (import.meta.env.VITE_API_URL || '').trim();
+let API_URL = rawEnvUrl && !rawEnvUrl.includes('calloction.onrender.com') ? rawEnvUrl : '';
 const isNative = typeof Capacitor !== 'undefined' && Capacitor.isNativePlatform();
 
 if (typeof window !== 'undefined' && window.location) {
