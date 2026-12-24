@@ -65,8 +65,6 @@ dist-ssr
 *.local
 !frontend/dist/
 !frontend/dist/**
-!whatsapp-admin/dist/
-!whatsapp-admin/dist/**
 
 # Environment variables
 .env

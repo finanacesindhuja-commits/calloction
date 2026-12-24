@@ -8,8 +8,7 @@ const morgan = require('morgan');
 const NodeCache = require('node-cache');
 const cron = require('node-cron');
 const axios = require('axios');
-const whatsappService = require('./whatsappService');
-const { createReminderService } = require('./reminderService');
+const localWhatsappService = require('./whatsappService');
 require('dotenv').config({ path: path.join(__dirname, '.env') });
 
 const cache = new NodeCache({ stdTTL: 15 });
@@ -102,12 +101,100 @@ const getPenalty = (scheduledDate, scheduleStatus) => {
   return diffDays > 0 ? diffDays * 20 : 0;
 };
 
-const reminderService = createReminderService({
-  supabase,
-  whatsappService,
-  getTodayIST,
-  getPenalty
-});
+const WHATSAPP_ADMIN_URL = (process.env.WHATSAPP_ADMIN_URL || '').trim().replace(/\/+$/, '');
+const WHATSAPP_API_KEY = (process.env.WHATSAPP_API_KEY || '').trim();
+const hasRemoteWhatsApp = Boolean(WHATSAPP_ADMIN_URL);
+
+function getWhatsAppDispatchHeaders() {
+  const headers = { 'Content-Type': 'application/json' };
+  if (WHATSAPP_API_KEY) headers['x-api-key'] = WHATSAPP_API_KEY;
+  return headers;
+}
+
+async function fetchRemoteWhatsAppStatus() {
+  if (!hasRemoteWhatsApp) return localWhatsappService.getStatus();
+  try {
+    const resp = await axios.get(`${WHATSAPP_ADMIN_URL}/api/whatsapp/status`, {
+      headers: WHATSAPP_API_KEY ? { 'x-api-key': WHATSAPP_API_KEY } : undefined,
+      timeout: 5000
+    });
+    return {
+      ...resp.data,
+      remote: true,
+      serviceUrl: WHATSAPP_ADMIN_URL
+    };
+  } catch (err) {
+    return {
+      status: 'DISCONNECTED',
+      isConnected: false,
+      user: null,
+      remote: true,
+      serviceUrl: WHATSAPP_ADMIN_URL,
+      lastError: `WhatsApp Admin unreachable: ${err.message}`
+    };
+  }
+}
+
+// Preserve receipt formatting helpers while routing sends to standalone WhatsApp Admin when WHATSAPP_ADMIN_URL is set
+const whatsappService = {
+  generateBillReceiptText: (p) => localWhatsappService.generateBillReceiptText(p),
+  generateForeclosureReceiptText: (p) => localWhatsappService.generateForeclosureReceiptText(p),
+  generatePendingSettlementReceiptText: (p) => localWhatsappService.generatePendingSettlementReceiptText(p),
+  generateSavingWithdrawalReceiptText: (p) => localWhatsappService.generateSavingWithdrawalReceiptText(p),
+  getStatus: () => (hasRemoteWhatsApp
+    ? { status: 'REMOTE', isConnected: true, remote: true, serviceUrl: WHATSAPP_ADMIN_URL }
+    : localWhatsappService.getStatus()),
+  async sendMessage(phone, text, options = {}) {
+    if (hasRemoteWhatsApp) {
+      try {
+        const resp = await axios.post(
+          `${WHATSAPP_ADMIN_URL}/api/whatsapp/dispatch`,
+          {
+            primaryPhone: phone,
+            text,
+            category: options.category || 'Collection Receipt',
+            memberName: options.memberName,
+            async: false
+          },
+          { headers: getWhatsAppDispatchHeaders(), timeout: 25000 }
+        );
+        return resp.data;
+      } catch (err) {
+        console.error('[Remote WhatsApp] dispatch failed:', err.message);
+        return { success: false, error: err.message };
+      }
+    }
+    return localWhatsappService.sendMessage(phone, text, options);
+  },
+  async sendBatchBills(bills) {
+    if (hasRemoteWhatsApp) {
+      try {
+        const resp = await axios.post(
+          `${WHATSAPP_ADMIN_URL}/api/whatsapp/dispatch-batch`,
+          { bills, async: true },
+          { headers: getWhatsAppDispatchHeaders(), timeout: 15000 }
+        );
+        return (bills || []).map(b => ({
+          memberName: b.memberName,
+          phone: b.phone,
+          queued: true,
+          remote: true,
+          success: true,
+          response: resp.data
+        }));
+      } catch (err) {
+        console.error('[Remote WhatsApp] batch dispatch failed:', err.message);
+        return (bills || []).map(b => ({
+          memberName: b.memberName,
+          phone: b.phone,
+          success: false,
+          error: err.message
+        }));
+      }
+    }
+    return localWhatsappService.sendBatchBills(bills);
+  }
+};
 
 // Google Sheets Sync Helper
 async function syncToGoogleSheets(action, payload) {
@@ -166,395 +253,27 @@ app.get('/api/health', (req, res) => {
     status: 'OK',
     uptime: Math.floor(process.uptime()),
     timestamp: new Date().toISOString(),
-    whatsappStatus: whatsappService.getStatus().status,
+    whatsappMode: hasRemoteWhatsApp ? 'remote' : 'local',
+    whatsappStatus: hasRemoteWhatsApp ? 'REMOTE' : localWhatsappService.getStatus().status,
     message: 'Collection Control Backend is online and awake!'
   });
 });
 
 // ============================================================
-// WHATSAPP AUTOMATION ENDPOINTS
+// WHATSAPP STATUS ENDPOINT (Proxied to Standalone WhatsApp Admin)
 // ============================================================
-app.get('/api/whatsapp/status', (req, res) => {
-  res.json(whatsappService.getStatus());
+app.get('/api/whatsapp/status', async (req, res) => {
+  const status = await fetchRemoteWhatsAppStatus();
+  res.json(status);
 });
 
-app.get('/api/whatsapp/activity', (req, res) => {
-  res.json(whatsappService.getActivity());
-});
-
-app.post('/api/whatsapp/backup', async (req, res) => {
-  try {
-    const saved = await whatsappService.saveSessionToSupabase({ updateBackup: true });
-    res.json({
-      success: Boolean(saved),
-      ...whatsappService.getStatus()
-    });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/api/whatsapp/restore-cloud', async (req, res) => {
-  try {
-    const restored = await whatsappService.restoreFromCloud();
-    res.json({
-      success: Boolean(restored),
-      message: restored ? 'Restored WhatsApp session from Supabase Storage' : 'No saved session found in Supabase Storage',
-      ...whatsappService.getStatus()
-    });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/api/whatsapp/logout', async (req, res) => {
-  try {
-    await whatsappService.resetAuth(true, { clearCloud: true });
-    res.json({ success: true, message: 'WhatsApp session reset' });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/api/whatsapp/restart', async (req, res) => {
-  try {
-    await whatsappService.resetAuth(true, { clearCloud: true });
-    res.json({ success: true, message: 'WhatsApp fresh pairing started' });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/api/whatsapp/test', async (req, res) => {
-  try {
-    const { phone, message } = req.body;
-    if (!phone) return res.status(400).json({ error: 'Phone number is required' });
-    const result = await whatsappService.sendMessage(
-      phone,
-      message || 'Sindhuja Fin WhatsApp Test Message',
-      { category: 'Test Message' }
-    );
-    res.json(result);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// ============================================================
-// PENDING PAYMENT REMINDER ENDPOINTS (Twice Daily + Manual)
-// ============================================================
-app.get('/api/reminders/overview', async (req, res) => {
-  try {
-    const { staffId, centerId, includeToday, onlyPartial } = req.query;
-    const includeFlag = includeToday !== undefined ? includeToday === 'true' : null;
-    const overview = await reminderService.getOverview({
-      staffId: staffId || null,
-      centerId: centerId || null,
-      includeToday: includeFlag,
-      onlyPartial: onlyPartial === 'true'
-    });
-    res.json(overview);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.get('/api/reminders/status', (req, res) => {
-  res.json({
-    ...reminderService.progress,
-    whatsappStatus: whatsappService.getStatus()
-  });
-});
-
-app.get('/api/reminders/history', async (req, res) => {
-  try {
-    const days = Number(req.query.days) || 7;
-    const history = await reminderService.getHistory(days);
-    res.json({ history });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/api/reminders/config', async (req, res) => {
-  try {
-    const { enabled, morningTime, eveningTime, catchUpWindowMinutes } = req.body || {};
-    const config = await reminderService.updateConfig({
-      enabled,
-      morningTime,
-      eveningTime,
-      catchUpWindowMinutes
-    });
-    res.json({ success: true, config });
-  } catch (err) {
-    res.status(400).json({ error: err.message });
-  }
-});
-
-app.post('/api/reminders/run', async (req, res) => {
-  try {
-    const body = req.body || {};
-    const slot = body.slot || req.query.slot || 'manual';
-    const source = body.source || req.query.source || 'manual-api';
-    const force = body.force === true || req.query.force === 'true';
-    const staffId = body.staffId || req.query.staffId || null;
-    const centerId = body.centerId || req.query.centerId || null;
-    const includeToday = body.includeToday !== undefined
-      ? Boolean(body.includeToday)
-      : (req.query.includeToday !== undefined ? req.query.includeToday === 'true' : null);
-    const onlyPartial = body.onlyPartial === true || req.query.onlyPartial === 'true';
-    const asyncRun = body.async === true || req.query.async === 'true';
-
-    const result = await reminderService.runReminderBatch({
-      slot,
-      source,
-      force,
-      staffId,
-      centerId,
-      includeToday,
-      onlyPartial,
-      asyncRun
-    });
-
-    const statusCode = result.async && result.started ? 202 : 200;
-    res.status(statusCode).json(result);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/api/reminders/send/:loanId', async (req, res) => {
-  try {
-    const { loanId } = req.params;
-    const { source, includeToday } = req.body || {};
-    const result = await reminderService.sendSingleMemberReminder(loanId, {
-      source: source || 'manual-single',
-      includeToday: includeToday !== undefined ? Boolean(includeToday) : true
-    });
-    if (!result.success) {
-      return res.status(400).json(result);
-    }
-    res.json(result);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// Interactive Web Page to Scan QR Code & Connect WhatsApp
 app.get('/whatsapp', (req, res) => {
-  res.send(`<!DOCTYPE html>
-<html lang="ta">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Sindhuja Fin - WhatsApp Automation Connect</title>
-  <script src="https://cdn.tailwindcss.com"></script>
-  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;700;800;900&display=swap" rel="stylesheet">
-  <style>
-    body { font-family: 'Plus Jakarta Sans', sans-serif; background-color: #0b0f19; color: #f8fafc; }
-  </style>
-</head>
-<body class="min-h-screen flex items-center justify-center p-4">
-  <div class="max-w-md w-full bg-slate-900/90 border border-white/10 rounded-3xl p-6 sm:p-8 backdrop-blur-xl shadow-2xl">
-    <div class="text-center mb-6">
-      <div class="inline-flex p-3 rounded-2xl bg-emerald-500/10 text-emerald-400 mb-3 border border-emerald-500/20">
-        <svg class="w-8 h-8" fill="currentColor" viewBox="0 0 24 24"><path d="M12.031 6.172c-3.181 0-5.767 2.586-5.768 5.766-.001 1.298.38 2.27 1.019 3.287l-.582 2.128 2.182-.573c.978.58 1.911.928 3.145.929 3.178 0 5.767-2.587 5.768-5.766.001-3.187-2.575-5.771-5.764-5.771zm3.392 8.244c-.144.405-.837.774-1.17.824-.299.045-.677.063-1.092-.069-.252-.08-.575-.187-.988-.365-1.739-.751-2.874-2.502-2.961-2.617-.087-.116-.708-.94-.708-1.793s.448-1.273.607-1.446c.159-.173.346-.217.462-.217l.332.007c.106.005.249-.04.39.298.144.347.491 1.2.534 1.287.043.087.072.188.014.304-.058.116-.087.188-.173.289l-.26.304c-.087.086-.177.18-.076.354.101.174.449.741.964 1.201.662.591 1.221.774 1.394.86.174.086.275.072.376-.043.101-.116.433-.506.549-.68.116-.173.231-.144.39-.086s1.011.477 1.184.564.289.13.332.202c.043.073.043.419-.101.824z"/></svg>
-      </div>
-      <h1 class="text-2xl font-black tracking-tight text-white">Sindhuja Finance</h1>
-      <p class="text-xs uppercase tracking-widest text-emerald-400 font-bold mt-1">WhatsApp Automation Connect</p>
-    </div>
-
-    <!-- Status Badge -->
-    <div id="statusBadge" class="flex items-center justify-center gap-2 py-2 px-4 rounded-xl mb-6 bg-slate-800 text-slate-400 text-xs font-bold uppercase tracking-wider">
-      <span class="w-2.5 h-2.5 rounded-full bg-slate-500 animate-pulse"></span>
-      Checking connection...
-    </div>
-
-    <!-- QR Code Section -->
-    <div id="qrSection" class="hidden text-center">
-      <div class="bg-white p-4 rounded-2xl inline-block shadow-lg mb-3">
-        <img id="qrImage" src="" alt="WhatsApp QR Code" class="w-64 h-64 mx-auto" style="image-rendering: pixelated;" />
-      </div>
-      <p id="qrTimestamp" class="text-[11px] text-emerald-400/80 font-mono mb-3"></p>
-      <div class="bg-slate-800/60 rounded-2xl p-4 text-left border border-white/5 mb-4">
-        <p class="text-xs font-bold text-emerald-400 uppercase tracking-wider mb-2">Connection Instructions:</p>
-        <ol class="text-xs text-slate-300 space-y-1.5 list-decimal list-inside leading-relaxed">
-          <li>Open <b>WhatsApp</b> on your mobile phone.</li>
-          <li>Go to <b>Menu (⋮)</b> or <b>Settings</b> and tap <b>Linked Devices</b>.</li>
-          <li>Tap <b>Link a Device</b>.</li>
-          <li>Scan the <b>QR Code</b> above using your camera.</li>
-        </ol>
-      </div>
-      <div class="mb-4">
-        <button id="refreshQrBtn" onclick="refreshQR()" class="inline-flex items-center gap-2 px-4 py-2 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 text-xs font-bold rounded-xl border border-white/10 transition-all hover:border-emerald-500/50">
-          <svg class="w-4 h-4 text-emerald-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"></path></svg>
-          Get Fresh QR Code
-        </button>
-      </div>
-      <p class="text-[11px] text-slate-500 animate-pulse">This page will automatically update once scanned...</p>
-    </div>
-
-    <!-- Connected Section -->
-    <div id="connectedSection" class="hidden text-center py-4">
-      <div class="w-16 h-16 bg-emerald-500/20 text-emerald-400 rounded-full flex items-center justify-center mx-auto mb-3 border border-emerald-500/30">
-        <svg class="w-8 h-8" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M5 13l4 4L19 7"></path></svg>
-      </div>
-      <h3 class="text-lg font-bold text-white mb-1">WhatsApp Connected Successfully!</h3>
-      <p id="connectedUser" class="text-xs text-emerald-400 font-mono font-bold mb-4">+91 XXXXXXXXXX</p>
-      
-      <div id="cloudBadge" class="inline-flex items-center gap-1.5 px-3 py-1 bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 rounded-full text-[11px] font-semibold mb-5">
-        <span>☁️</span> Supabase Cloud Session: Auto-Saved (Render restart safe)
-      </div>
-
-      <p class="text-xs text-slate-400 bg-slate-800/40 p-3 rounded-xl border border-white/5 mb-6 leading-relaxed">
-        Automatic WhatsApp receipts are sent on collection submission, and pending payment reminders (with EMI, penalty &amp; RO contact) are sent twice daily.
-      </p>
-
-      <!-- Test Message Form -->
-      <div class="bg-slate-800/50 rounded-2xl p-4 border border-white/5 text-left mb-4">
-        <label class="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">Send Test Message (Phone Number):</label>
-        <div class="flex gap-2">
-          <input id="testPhone" type="text" placeholder="10 Digit Mobile No" class="flex-1 bg-slate-900 border border-white/10 text-white rounded-xl px-3 py-2 text-xs font-mono outline-none focus:border-emerald-500" />
-          <button onclick="sendTestMessage()" class="bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold px-4 py-2 rounded-xl transition-all">Send</button>
-        </div>
-        <p id="testResult" class="text-[11px] mt-2 hidden"></p>
-      </div>
-
-      <button onclick="logoutWhatsApp()" class="text-xs text-red-400 hover:text-red-300 font-bold tracking-wider uppercase underline transition-all">Disconnect / Link Another Number</button>
-    </div>
-
-    <!-- Loading Spinner -->
-    <div id="loadingSection" class="text-center py-8">
-      <div class="animate-spin rounded-full h-10 w-10 border-t-2 border-b-2 border-emerald-500 mx-auto mb-3"></div>
-      <p id="loadingText" class="text-xs text-slate-300 font-semibold mb-1">Starting WhatsApp Engine...</p>
-      <p id="loadingSubText" class="text-[11px] text-slate-500 mb-5">Generating QR Code, please wait a few seconds...</p>
-      <button id="forceQrBtn" onclick="refreshQR()" class="inline-flex items-center gap-2 px-4 py-2 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 text-xs font-bold rounded-xl border border-white/10 transition-all hover:border-emerald-500/50">
-        <svg class="w-4 h-4 text-emerald-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"></path></svg>
-        Force Fresh QR Code
-      </button>
-    </div>
-  </div>
-
-  <script>
-    let isResetting = false;
-
-    async function checkStatus() {
-      try {
-        const res = await fetch('/api/whatsapp/status', { cache: 'no-store' });
-        const data = await res.json();
-
-        const badge = document.getElementById('statusBadge');
-        const qrSection = document.getElementById('qrSection');
-        const connectedSection = document.getElementById('connectedSection');
-        const loadingSection = document.getElementById('loadingSection');
-
-        if (data.isConnected) {
-          isResetting = false;
-          badge.className = 'flex items-center justify-center gap-2 py-2 px-4 rounded-xl mb-6 bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 text-xs font-bold uppercase tracking-wider';
-          badge.innerHTML = '<span class="w-2.5 h-2.5 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]"></span> Connected & Active';
-          
-          document.getElementById('connectedUser').textContent = (data.user?.phone ? '+' + data.user.phone : '') + (data.user?.name ? ' (' + data.user.name + ')' : '');
-          
-          qrSection.classList.add('hidden');
-          loadingSection.classList.add('hidden');
-          connectedSection.classList.remove('hidden');
-        } else if (data.status === 'SCAN_QR' && data.qrCode) {
-          isResetting = false;
-          badge.className = 'flex items-center justify-center gap-2 py-2 px-4 rounded-xl mb-6 bg-yellow-500/10 text-yellow-400 border border-yellow-500/20 text-xs font-bold uppercase tracking-wider';
-          badge.innerHTML = '<span class="w-2.5 h-2.5 rounded-full bg-yellow-400 animate-ping"></span> QR Code Ready - Please Scan';
-
-          const imgEl = document.getElementById('qrImage');
-          if (imgEl.src !== data.qrCode) {
-            imgEl.src = data.qrCode;
-          }
-          const tsEl = document.getElementById('qrTimestamp');
-          if (data.qrGeneratedAt) {
-            const ageSec = Math.max(0, Math.floor((Date.now() - data.qrGeneratedAt) / 1000));
-            tsEl.textContent = 'QR Refreshed ' + ageSec + 's ago (Auto-updates if expired)';
-          } else {
-            tsEl.textContent = '';
-          }
-          connectedSection.classList.add('hidden');
-          loadingSection.classList.add('hidden');
-          qrSection.classList.remove('hidden');
-        } else {
-          badge.className = 'flex items-center justify-center gap-2 py-2 px-4 rounded-xl mb-6 bg-slate-800 text-slate-400 text-xs font-bold uppercase tracking-wider';
-          badge.innerHTML = '<span class="w-2.5 h-2.5 rounded-full bg-slate-500 animate-pulse"></span> ' + (isResetting ? 'Generating Fresh QR...' : 'Connecting to WhatsApp...');
-
-          const loadingText = document.getElementById('loadingText');
-          const loadingSubText = document.getElementById('loadingSubText');
-          loadingText.textContent = isResetting ? 'Resetting Session & Creating QR...' : ('Status: ' + (data.status || 'CONNECTING'));
-          loadingSubText.textContent = data.lastError ? ('Last note: ' + data.lastError + ' — auto-recovering...') : 'Waiting for WhatsApp QR Code...';
-
-          qrSection.classList.add('hidden');
-          connectedSection.classList.add('hidden');
-          loadingSection.classList.remove('hidden');
-        }
-      } catch (err) {
-        console.error('Status check error:', err);
-      }
-    }
-
-    async function sendTestMessage() {
-      const phone = document.getElementById('testPhone').value.trim();
-      const resEl = document.getElementById('testResult');
-      if (!phone) return alert('Please enter a valid phone number');
-      resEl.className = 'text-[11px] mt-2 text-slate-400 block';
-      resEl.textContent = 'Sending...';
-      try {
-        const res = await fetch('/api/whatsapp/test', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ phone, message: '🎉 Greetings! Sindhuja Finance WhatsApp receipt automation is now connected successfully.' })
-        });
-        const data = await res.json();
-        if (data.success) {
-          resEl.className = 'text-[11px] mt-2 text-emerald-400 block font-bold';
-          resEl.textContent = '✅ Test message delivered successfully!';
-        } else {
-          resEl.className = 'text-[11px] mt-2 text-red-400 block';
-          resEl.textContent = '❌ Failed to send: ' + (data.error || 'Unknown error');
-        }
-      } catch (e) {
-        resEl.className = 'text-[11px] mt-2 text-red-400 block';
-        resEl.textContent = '❌ Error: ' + e.message;
-      }
-    }
-
-    async function refreshQR() {
-      if (isResetting) return;
-      isResetting = true;
-      const btn1 = document.getElementById('refreshQrBtn');
-      const btn2 = document.getElementById('forceQrBtn');
-      if (btn1) btn1.disabled = true;
-      if (btn2) btn2.disabled = true;
-
-      const badge = document.getElementById('statusBadge');
-      badge.innerHTML = '<span class="w-2.5 h-2.5 rounded-full bg-yellow-400 animate-spin"></span> Generating Fresh QR Code...';
-      try {
-        await fetch('/api/whatsapp/restart', { method: 'POST' });
-      } catch (e) {
-        console.error(e);
-      } finally {
-        setTimeout(() => {
-          if (btn1) btn1.disabled = false;
-          if (btn2) btn2.disabled = false;
-          checkStatus();
-        }, 1500);
-      }
-    }
-
-    async function logoutWhatsApp() {
-      if (!confirm('Do you want to disconnect WhatsApp session?')) return;
-      await fetch('/api/whatsapp/logout', { method: 'POST' });
-      location.reload();
-    }
-
-    setInterval(checkStatus, 2000);
-    checkStatus();
-  </script>
-</body>
-</html>`);
+  if (hasRemoteWhatsApp) {
+    return res.redirect(302, WHATSAPP_ADMIN_URL);
+  }
+  res.status(200).send(
+    '<html><body style="font-family:sans-serif;background:#0b0f19;color:#f8fafc;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:24px;"><div style="max-width:460px;background:#111827;border:1px solid rgba(255,255,255,0.1);border-radius:16px;padding:24px;text-align:center;"><h2 style="margin:0 0 8px;">WhatsApp Admin Moved</h2><p style="color:#94a3b8;font-size:14px;line-height:1.5;">WhatsApp QR pairing, reminders, and logs are now hosted in the standalone <b>whatsapp-admin</b> deployment. Set <code>WHATSAPP_ADMIN_URL</code> in backend environment variables to link it.</p></div></body></html>'
+  );
 });
 
 // ============================================================
@@ -3560,21 +3279,6 @@ app.post('/api/login', async (req, res) => {
   }
 });
 
-// Serve WhatsApp Admin standalone build if available at /whatsapp-admin
-const whatsappAdminDist = path.join(__dirname, '../whatsapp-admin/dist');
-if (fs.existsSync(whatsappAdminDist)) {
-  app.get('/whatsapp-admin', (req, res, next) => {
-    if (req.originalUrl.split('?')[0] === '/whatsapp-admin') {
-      return res.redirect(301, '/whatsapp-admin/');
-    }
-    return next();
-  });
-  app.use('/whatsapp-admin', express.static(whatsappAdminDist));
-  app.get('/whatsapp-admin/*', (req, res) => {
-    res.sendFile(path.join(whatsappAdminDist, 'index.html'));
-  });
-}
-
 // Serve Static Files from Frontend Dist folder
 app.use(express.static(path.join(__dirname, '../frontend/dist')));
 
@@ -3932,8 +3636,8 @@ const server = app.listen(PORT, '0.0.0.0', () => {
     checkAndRunDailySync('watchdog-5min');
   }, 5 * 60 * 1000);
 
-  // Initialize WhatsApp Automation Engine ONLY on Render cloud (or when ENABLE_WHATSAPP=true locally)
-  // Prevents a local dev/PC instance from conflicting (Code 440) with the live cloud WhatsApp session
+  // Initialize fallback local Baileys ONLY if standalone WHATSAPP_ADMIN_URL is not configured
+  // When WHATSAPP_ADMIN_URL is set, standalone whatsapp-admin owns the socket to prevent 440 Connection Replaced conflicts.
   const isRenderCloud = Boolean(
     process.env.RENDER ||
     process.env.RENDER_SERVICE_ID ||
@@ -3941,48 +3645,24 @@ const server = app.listen(PORT, '0.0.0.0', () => {
     process.env.ENABLE_WHATSAPP === 'true'
   );
 
-  if (isRenderCloud) {
-    whatsappService.init().catch(err => {
-      console.error('[WhatsApp] Failed to start WhatsApp engine:', err.message);
+  if (hasRemoteWhatsApp) {
+    console.log(`[WhatsApp] Delegating WhatsApp connection & receipts to standalone WhatsApp Admin: ${WHATSAPP_ADMIN_URL}`);
+  } else if (isRenderCloud) {
+    localWhatsappService.init().catch(err => {
+      console.error('[WhatsApp] Failed to start fallback WhatsApp engine:', err.message);
     });
 
-    // WhatsApp Watchdog: Check every 1 minute — auto-reinitialize only if truly idle/disconnected
     setInterval(() => {
-      const status = whatsappService.getStatus();
-      if (!whatsappService.isShuttingDown && status.status === 'DISCONNECTED' && !whatsappService.isInitializing && !whatsappService.isResetting && !whatsappService.reconnectTimer) {
+      const status = localWhatsappService.getStatus();
+      if (!localWhatsappService.isShuttingDown && status.status === 'DISCONNECTED' && !localWhatsappService.isInitializing && !localWhatsappService.isResetting && !localWhatsappService.reconnectTimer) {
         console.log('[WhatsApp Watchdog] Disconnected detected — attempting auto-reconnect...');
-        whatsappService.init().catch(err => {
+        localWhatsappService.init().catch(err => {
           console.error('[WhatsApp Watchdog] Reconnect failed:', err.message);
         });
       }
-    }, 60 * 1000); // Every 1 minute
-
-    // Twice-Daily WhatsApp Payment Reminder Scheduler (IST)
-    // Runs every minute at :00 in Asia/Kolkata + 20s precision backup ticker so slots fire on the exact minute
-    cron.schedule('* * * * *', async () => {
-      if (!whatsappService.isShuttingDown) {
-        await reminderService.checkAndRunScheduledReminders('cron-ist');
-      }
-    }, {
-      timezone: "Asia/Kolkata",
-      noOverlap: true
-    });
-
-    setInterval(() => {
-      if (!whatsappService.isShuttingDown) {
-        reminderService.checkAndRunScheduledReminders('precision-20s');
-      }
-    }, 20 * 1000);
-
-    setTimeout(() => {
-      if (!whatsappService.isShuttingDown) {
-        reminderService.checkAndRunScheduledReminders('startup-delay');
-      }
-    }, 15 * 1000);
-
-    console.log('[Reminders] Exact-minute twice-daily IST payment reminder scheduler active.');
+    }, 60 * 1000);
   } else {
-    console.log('[WhatsApp] Local machine detected — skipping auto-connect so Render cloud WhatsApp stays uninterrupted (set ENABLE_WHATSAPP=true to enable locally).');
+    console.log('[WhatsApp] Local machine detected — skipping Baileys auto-connect (set WHATSAPP_ADMIN_URL to connect standalone WhatsApp Admin).');
   }
 
   // LAYER 5: Render Free Tier Keep-Alive Self-Pinger
@@ -4020,9 +3700,11 @@ const handleShutdown = async (signal) => {
   console.log(`[Server] Received ${signal}. Shutting down gracefully...`);
   const forceExitTimer = setTimeout(() => process.exit(0), 6000);
   forceExitTimer.unref();
-  try {
-    await whatsappService.gracefulShutdown();
-  } catch (_) {}
+  if (!hasRemoteWhatsApp) {
+    try {
+      await localWhatsappService.gracefulShutdown();
+    } catch (_) {}
+  }
   server.close(() => {
     clearTimeout(forceExitTimer);
     process.exit(0);

@@ -19,9 +19,8 @@ The **Collection Control System** is a robust web application designed for finan
 ## 📂 Project Structure
 
 ```text
-├── backend/            # Express.js API + Baileys WhatsApp Engine
+├── backend/            # Express.js API + Receipt Proxy to Standalone WhatsApp Admin
 ├── frontend/           # Collection Control React Application (RO Portal)
-├── whatsapp-admin/     # Standalone WhatsApp Admin React Application
 ├── package.json        # Root workspace and build scripts
 └── README.md
 ```
@@ -75,14 +74,13 @@ The **Collection Control System** is a robust web application designed for finan
 5. Output Directory: `dist`.
 6. Set Environment Variable: `VITE_API_URL` (pointing to your Render backend).
 
-### WhatsApp Admin (Vercel - Separate Deployment)
-1. Create a new Vercel project linked to the same GitHub repo.
-2. Framework: Vite.
-3. Root Directory: `whatsapp-admin`.
-4. Build Command: `npm run build`
-5. Output Directory: `dist`.
-6. Set Environment Variable: `VITE_API_URL` (e.g., `https://calloction.onrender.com`).
-7. Also available on the Render backend at `/whatsapp-admin/` after `npm run build`.
+### Standalone WhatsApp Admin (`../whatsapp-admin`)
+WhatsApp QR pairing, Baileys session persistence, twice-daily IST payment reminders, and delivery logs now live in the sibling standalone folder `../whatsapp-admin` (with its own `backend/` and `frontend/`).
+
+To connect Collection Control to your deployed standalone WhatsApp Admin service:
+1. Deploy `../whatsapp-admin` separately (see `../whatsapp-admin/README.md`).
+2. Add `WHATSAPP_ADMIN_URL=https://<your-whatsapp-admin>.onrender.com` (and optional `WHATSAPP_API_KEY`) to Collection Control's `backend` environment variables on Render.
+3. Collection Control will proxy `/api/whatsapp/status` and forward receipts/NOCs/settlements cleanly without opening a competing WhatsApp session.
 
 ## 📄 License
 MIT

@@ -16,3 +16,5 @@ services:
         value: https://calloction.onrender.com
       - key: NODE_ENV
         value: production
+      - key: WHATSAPP_ADMIN_URL
+        value: https://whatsapp-admin-a8gv.onrender.com

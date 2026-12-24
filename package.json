@@ -2,14 +2,12 @@
   "name": "collection-control-root",
   "version": "1.0.0",
   "scripts": {
-    "install:all": "npm install && npm install --include=dev --prefix backend && npm install --include=dev --prefix frontend && npm install --include=dev --prefix whatsapp-admin",
-    "build": "npm install --prefix backend && npm install --include=dev --prefix frontend && npm run build --prefix frontend && npm install --include=dev --prefix whatsapp-admin && npm run build --prefix whatsapp-admin",
+    "install:all": "npm install && npm install --include=dev --prefix backend && npm install --include=dev --prefix frontend",
+    "build": "npm install --prefix backend && npm install --include=dev --prefix frontend && npm run build --prefix frontend",
     "build:frontend": "npm run build --prefix frontend",
-    "build:whatsapp-admin": "npm run build --prefix whatsapp-admin",
     "start": "node backend/index.js",
     "dev:backend": "npm start --prefix backend",
     "dev:frontend": "npm run dev --prefix frontend",
-    "dev:whatsapp-admin": "npm run dev --prefix whatsapp-admin",
-    "prod": "npm run build:frontend && npm run build:whatsapp-admin && npm start"
+    "prod": "npm run build:frontend && npm start"
   }
 }
