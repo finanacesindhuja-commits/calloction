@@ -846,12 +846,13 @@ app.get('/api/stats', cacheMiddleware(15), async (req, res) => {
             // If no payment was made today, whatever is due right now was also due this morning
             startOfDayTarget += due > 0 ? due : 0;
           }
-        } else if (isForeclosedRow && approvedDate === today) {
-          // Include future-dated schedules that were settled today via foreclosure (EMI-only cash collected)
+        } else if (approvedDate === today && (isForeclosedRow || settled || (Number(s.collected_amount) || 0) > 0)) {
+          // Include future-dated schedules that were settled today via foreclosure OR advance collection (count on bill date only)
           const collected = Number(s.collected_amount) || 0;
           if (collected > 0) {
             strictlyCollectedToday += collected;
             startOfDayTarget += collected;
+            if (!isForeclosedRow && s.id) todayScheduleIds.push(s.id);
           }
         }
       });

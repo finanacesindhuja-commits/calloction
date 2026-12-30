@@ -348,12 +348,27 @@ export default function Collections() {
   });
   centerGlobalTarget = totalCenterTarget;
 
+  const toIstDateStr = (isoStr) => {
+    if (!isoStr) return '';
+    const dt = new Date(isoStr);
+    if (Number.isNaN(dt.getTime())) return '';
+    return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(dt);
+  };
+
   const totalCenterCollected = members.reduce((sum, member) => {
-    // Count collections belonging to the currently viewed scheduled date across all center members
-    const memberSchedules = schedules.filter(s => 
-      (s.loan_id === member.id || (s.member_name && member.member_name && s.member_name.trim().toLowerCase() === member.member_name.trim().toLowerCase())) && 
-      String(s.scheduled_date || '').split('T')[0].split(' ')[0] === selectedDate
-    );
+    // Force Close and Advance bills count ONLY on their actual bill date (approved_at IST), never on their future EMI date
+    const memberSchedules = schedules.filter((s) => {
+      const isMatch =
+        s.loan_id === member.id ||
+        (s.member_name && member.member_name && s.member_name.trim().toLowerCase() === member.member_name.trim().toLowerCase());
+      if (!isMatch) return false;
+      const schedDate = String(s.scheduled_date || '').split('T')[0].split(' ')[0];
+      const billDate = toIstDateStr(s.approved_at);
+      const isFc = String(s.plan_name || '').trim().toUpperCase().startsWith('FORECLOSED');
+      const isAdvance = Boolean(billDate) && Boolean(schedDate) && billDate < schedDate;
+      const effectiveDate = (isFc || isAdvance) ? (billDate || schedDate) : schedDate;
+      return effectiveDate === selectedDate;
+    });
     return sum + memberSchedules.reduce((acc, s) => acc + Number(s.collected_amount || 0), 0);
   }, 0);
 
